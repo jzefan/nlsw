@@ -90,6 +90,7 @@ module.exports = function (app) {
   app.get('/invoices', requireTenant, invoiceApiController.getInvoiceList);
   app.get('/invoices/:waybillNo', requireTenant, invoiceApiController.getInvoiceDetail);
   app.post('/invoices/:waybillNo/report-title', requireTenant, invoiceApiController.updateInvoiceReportTitle);
+  app.post('/invoices/:waybillNo/shipment-info', requireTenant, invoiceApiController.updateInvoiceShipmentInfo);
   app.post('/build_ship_invoice', requireTenant, invoiceApiController.buildShipInvoice);
   app.post('/build_truck_invoice', requireTenant, invoiceApiController.buildTruckInvoice);
   app.post('/delete_invoice', requireTenant, invoiceApiController.deleteInvoice);
@@ -117,6 +118,14 @@ module.exports = function (app) {
   app.get('/attendance/requests/:id/attachments/:attachmentId', requireTenant, requireAttendanceEnabled, attendanceApiController.getRequestAttachment);
   app.post('/attendance/requests/:id/withdraw', requireTenant, requireAttendanceEnabled, requireEmployee, requireSameOrigin, attendanceApiController.withdrawRequest);
   app.post('/attendance/requests/:id/review', requireTenant, requireAttendanceEnabled, requireEmployee, requireSameOrigin, attendanceApiController.reviewRequest);
+  // 请假修改：提交 / 撤销 / 审批（新值只在修改被批准后写回原申请）
+  app.post('/attendance/requests/:id/edit', requireTenant, requireAttendanceEnabled, requireEmployee, requireSameOrigin, attendanceApiController.updateRequest);
+  app.post('/attendance/requests/:id/edit/withdraw', requireTenant, requireAttendanceEnabled, requireEmployee, requireSameOrigin, attendanceApiController.withdrawRequestEdit);
+  app.post('/attendance/requests/:id/edit/review', requireTenant, requireAttendanceEnabled, requireEmployee, requireSameOrigin, attendanceApiController.reviewRequestEdit);
+  // 取消已通过的申请：提交 / 撤销 / 审批（批准后才置为已取消）
+  app.post('/attendance/requests/:id/cancel', requireTenant, requireAttendanceEnabled, requireEmployee, requireSameOrigin, attendanceApiController.cancelRequest);
+  app.post('/attendance/requests/:id/cancel/withdraw', requireTenant, requireAttendanceEnabled, requireEmployee, requireSameOrigin, attendanceApiController.withdrawRequestCancel);
+  app.post('/attendance/requests/:id/cancel/review', requireTenant, requireAttendanceEnabled, requireEmployee, requireSameOrigin, attendanceApiController.reviewRequestCancel);
   app.get('/attendance/users/people', requireTenant, requireAttendanceEnabled, attendanceApiController.listPeople);
   app.post('/attendance/users/profile', requireTenant, requireAttendanceEnabled, requireSameOrigin, attendanceApiController.updateEmployeeProfile);
   app.get('/attendance/calendar', requireTenant, requireAttendanceEnabled, attendanceApiController.getCalendar);
@@ -134,6 +143,12 @@ module.exports = function (app) {
   app.post('/attendance/ledger/close', requireTenant, requireAttendanceEnabled, requireSameOrigin, attendanceLedgerController.closeMonth);
   app.post('/attendance/ledger/reopen', requireTenant, requireAttendanceEnabled, requireSameOrigin, attendanceLedgerController.reopenMonth);
   app.get('/attendance/ledger/statistics', requireTenant, requireAttendanceEnabled, attendanceLedgerController.getStatistics);
+  // 按人统计（月 / 年）：台账页「统计」下拉的月统计 / 年统计
+  app.get('/attendance/ledger/person-stats', requireTenant, requireAttendanceEnabled, attendanceLedgerController.getPersonStatistics);
+  // 单人当月明细：申请明细 + 导入的违纪次数 + 汇总口径
+  app.get('/attendance/ledger/person-detail', requireTenant, requireAttendanceEnabled, attendanceLedgerController.getPersonDetail);
+  // 考勤日志：本月所有人的申请明细 + 导入的迟到/早退记录
+  app.get('/attendance/ledger/attendance-log', requireTenant, requireAttendanceEnabled, attendanceLedgerController.getAttendanceLog);
   app.get('/attendance/ledger/actual-rule', requireTenant, requireAttendanceEnabled, attendanceLedgerController.getActualRule);
   app.post('/attendance/ledger/actual-rule', requireTenant, requireAttendanceEnabled, requireSameOrigin, attendanceLedgerController.saveActualRule);
   app.get('/attendance/ledger/locks', requireTenant, requireAttendanceEnabled, attendanceLedgerController.listMonthLocks);
@@ -153,6 +168,9 @@ module.exports = function (app) {
   app.post('/attendance/payroll/statements/:employeeId/:month/publish', requireTenant, requireAttendanceEnabled, requireSameOrigin, payrollController.publish);
   app.post('/attendance/payroll/statements/:employeeId/:month/withdraw', requireTenant, requireAttendanceEnabled, requireSameOrigin, payrollController.withdraw);
   app.post('/attendance/payroll/statements/:employeeId/:month/payments', requireTenant, requireAttendanceEnabled, requireSameOrigin, payrollController.addPayment);
+  // 清除已录入的工资条（硬删，不可恢复）：单人与整月两个入口，都只给薪资角色「财务」
+  app.post('/attendance/payroll/statements/:employeeId/:month/clear', requireTenant, requireAttendanceEnabled, requireSameOrigin, payrollController.clearEmployeeStatement);
+  app.post('/attendance/payroll/clear-batch/:month', requireTenant, requireAttendanceEnabled, requireSameOrigin, payrollController.clearMonthStatements);
   // 按月批量：导入工资草稿（名单匹配在前端完成，这里只收员工与金额）与批量发布待发布草稿
   app.post('/attendance/payroll/import/:month', requireTenant, requireAttendanceEnabled, requireSameOrigin, payrollController.importDrafts);
   app.post('/attendance/payroll/publish-batch/:month', requireTenant, requireAttendanceEnabled, requireSameOrigin, payrollController.publishBatch);

@@ -7,6 +7,7 @@ import { toast } from 'vue-sonner'
 
 import AppSidebar from '@/components/app-sidebar/index.vue'
 import GlobalSearchDialog from '@/components/global-search-dialog.vue'
+import InstallAppButton from '@/components/install-app-button.vue'
 import NoticeBell from '@/components/notice/notice-bell.vue'
 import PaymentQRDialog from '@/components/subscription-reminder/PaymentQRDialog.vue'
 import SubscriptionBanner from '@/components/subscription-reminder/SubscriptionBanner.vue'
@@ -204,6 +205,8 @@ const breadcrumbs = computed(() => {
         <div class="ml-auto flex items-center space-x-2">
           <GlobalSearchDialog />
           <NoticeBell />
+          <!-- 移动端把系统装到桌面；已从桌面图标打开时组件自己隐藏 -->
+          <InstallAppButton />
           <template v-if="!authStore.isStandalone">
             <!-- 租户信息 (standalone 模式下隐藏, 移动端隐藏) -->
             <div v-if="tenant" class="hidden sm:flex items-center gap-1.5 text-sm text-muted-foreground">

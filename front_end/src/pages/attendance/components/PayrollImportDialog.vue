@@ -11,7 +11,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { payrollComponentFields } from '@/services/api/attendance.api'
 import { importPayrollDrafts, type PayrollComponents, type PayrollImportSummary, type PayrollStatementRow } from '@/services/api/payroll.api'
 import { useDevice } from '@/composables/use-device'
-import { computePayrollTotals } from '@/constants/payroll-fields'
+import { computePayrollTotals, payrollTaxOnlyKeys } from '@/constants/payroll-fields'
 import { formatCents } from '@/utils/payroll'
 
 const props = defineProps<{ month: string, rows: PayrollStatementRow[] }>()
@@ -64,6 +64,7 @@ const columnAliases: Record<ComponentKey, string[]> = {
   sickLeaveDeductionCents: ['病假扣款'],
   personalLeaveDeductionCents: ['事假扣款'],
   absenceDeductionCents: ['旷工扣款'],
+  specialAdditionalDeductionCents: ['专项附加', '附加扣除', '专项扣除'],
   incomeTaxCents: ['个人所得税', '个税', '个税扣款'],
 }
 
@@ -133,16 +134,19 @@ function matchComponentKey(label: string): ComponentKey | null {
   return null
 }
 
-/** 单元格 → 分。空白（含「-」「无」）返回 undefined 视作 0；解析不出或负数返回 null 表示该行有问题。 */
-function cellToCents(value: unknown): number | undefined | null {
+/**
+ * 单元格 → 分。空白（含「-」「无」）返回 undefined 视作 0；解析不出返回 null 表示该行有问题。
+ * signed 只给专项附加扣除用（允许负数＝当期冲回），其余录入项一律不能为负。
+ */
+function cellToCents(value: unknown, signed = false): number | undefined | null {
   if (value === null || value === undefined) return undefined
-  if (typeof value === 'number') return Number.isFinite(value) && value >= 0 ? Math.round(value * 100) : null
+  if (typeof value === 'number') return Number.isFinite(value) && (signed || value >= 0) ? Math.round(value * 100) : null
   const text = String(value).trim()
   if (!text || ['-', '—', '–', '/', '无'].includes(text)) return undefined
   const cleaned = text.replace(/[¥￥,\s\u3000]/g, '').replace(/\(元\)$|元$/, '')
-  if (!/^\d+(\.\d+)?$/.test(cleaned)) return null
+  if (!(signed ? /^-?\d+(\.\d+)?$/ : /^\d+(\.\d+)?$/).test(cleaned)) return null
   const cents = Math.round(Number(cleaned) * 100)
-  return cents >= 0 && Number.isSafeInteger(cents) ? cents : null
+  return Number.isSafeInteger(cents) ? cents : null
 }
 
 /** 只取当前行的列名（找表头行用，不把下一行拼进来）。 */
@@ -220,7 +224,7 @@ function statusOf(row: PayrollStatementRow): RowStatus {
   return 'new'
 }
 
-/** 16 项全 0 的工资明细：文件里没写的列按 0 计。 */
+/** 17 项全 0 的工资明细：文件里没写的列按 0 计。 */
 function blankComponents(): PayrollComponents {
   const value = {} as PayrollComponents
   for (const [key] of payrollComponentFields) value[key] = 0
@@ -245,8 +249,9 @@ function buildPreview(matrix: unknown[][], plan: ColumnPlan): PreviewRow[] {
     const components = blankComponents()
     const invalidFields: string[] = []
     for (const { column, key } of plan.components) {
-      const cents = cellToCents(raw[column])
-      if (cents === null) invalidFields.push(`${payrollComponentFields.find(([item]) => item === key)?.[1] ?? key}不是有效金额（不能为负）`)
+      const signed = payrollTaxOnlyKeys.includes(key)
+      const cents = cellToCents(raw[column], signed)
+      if (cents === null) invalidFields.push(`${payrollComponentFields.find(([item]) => item === key)?.[1] ?? key}不是有效金额${signed ? '' : '（不能为负）'}`)
       else if (cents !== undefined) components[key] = cents
     }
 
@@ -361,8 +366,9 @@ async function handleFile(event: Event) {
  * 「补贴 / 请假」这类分组在首行横向合并、子列写第二行。汇总列留空不填也行。
  */
 function downloadTemplate() {
-  const first = ['姓名', '基本工资', '绩效工资', '岗位工资', '工龄工资', '满勤奖', '补贴', '', '', '', '社保公司承担', '公积金公司承担', '工资总额（含社保公积金）', '社保个人承担', '公积金个人承担', '请假', '', '旷工', '合计应发（不含）', '个人所得税扣款', '实发金额']
-  const second = ['', '', '', '', '', '', '交通补贴', '午餐补贴', '加班补贴', '福利', '', '', '', '', '病假', '事假', '', '', '', '']
+  const first = ['姓名', '基本工资', '绩效工资', '岗位工资', '工龄工资', '满勤奖', '补贴', '', '', '', '社保公司承担', '公积金公司承担', '工资总额（含社保公积金）', '社保个人承担', '公积金个人承担', '请假', '', '旷工', '合计应发（不含）', '专项附加扣除', '个人所得税扣款', '实发金额']
+  // 第二行只填两级表头（补贴 / 请假）的子列，其余位置留空；病假/事假必须与首行的「请假」对齐
+  const second = ['', '', '', '', '', '', '交通补贴', '午餐补贴', '加班补贴', '福利', '', '', '', '', '', '病假', '事假', '', '', '', '', '']
   const sheet = XLSX.utils.aoa_to_sheet([first, second])
   const merges: XLSX.Range[] = []
   // 列名只在首行 → 纵向合并两行

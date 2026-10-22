@@ -6,16 +6,17 @@ import { useAuthStore } from '@/stores/auth'
 import { isFullPrivilege } from '@/utils/module-access'
 
 /** 有待审批入口的五类，也是审批页待办链接的取值集合。 */
-export type ApprovalKind = 'leave' | 'overtime' | 'fieldwork' | 'appeal' | 'seal'
+export type ApprovalKind = 'leave' | 'overtime' | 'fieldwork' | 'outing' | 'appeal' | 'seal'
 
-/** 展示顺序：请假 → 加班 → 出差 → 申述 → 用章（与侧栏「待我审批」子项顺序一致）。 */
-export const approvalKindOrder: ApprovalKind[] = ['leave', 'overtime', 'fieldwork', 'appeal', 'seal']
+/** 展示顺序：请假 → 加班 → 出差 → 外勤 → 申述 → 用章（与侧栏「待我审批」子项顺序一致）。 */
+export const approvalKindOrder: ApprovalKind[] = ['leave', 'overtime', 'fieldwork', 'outing', 'appeal', 'seal']
 
 /** 短名：页面待办链接里用，短到不抢视觉。 */
 export const approvalKindLabels: Record<ApprovalKind, string> = {
   leave: '请假',
   overtime: '加班',
   fieldwork: '出差',
+  outing: '外勤',
   appeal: '申述',
   seal: '用章',
 }
@@ -25,6 +26,7 @@ export const approvalKindLinks: Record<ApprovalKind, string> = {
   leave: '/attendance/approvals?type=leave',
   overtime: '/attendance/approvals?type=overtime',
   fieldwork: '/attendance/approvals?type=fieldwork',
+  outing: '/attendance/approvals?type=outing',
   appeal: '/attendance/approvals?type=appeal',
   seal: '/seal/requests?view=inbox',
 }
@@ -37,7 +39,7 @@ const POLL_INTERVAL = 60000
  */
 export const useApprovalStore = defineStore('approvals', () => {
   const authStore = useAuthStore()
-  const counts = ref<Record<ApprovalKind, number>>({ leave: 0, overtime: 0, fieldwork: 0, appeal: 0, seal: 0 })
+  const counts = ref<Record<ApprovalKind, number>>({ leave: 0, overtime: 0, fieldwork: 0, outing: 0, appeal: 0, seal: 0 })
   let timer: ReturnType<typeof setInterval> | null = null
   let inFlight = false
 
@@ -87,6 +89,7 @@ export const useApprovalStore = defineStore('approvals', () => {
           counts.value.leave = Number(data.leave) || 0
           counts.value.overtime = Number(data.overtime) || 0
           counts.value.fieldwork = Number(data.fieldwork) || 0
+          counts.value.outing = Number(data.outing) || 0
           counts.value.appeal = Number(data.appeal) || 0
         }).catch(() => {}),
       ]

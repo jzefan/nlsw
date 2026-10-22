@@ -121,9 +121,24 @@ function getAttendancePolicy(tenant) {
   }
   const hoursPerDay = Number.isInteger(settings.attendanceHoursPerDay) && settings.attendanceHoursPerDay >= 1 && settings.attendanceHoursPerDay <= 24
     ? settings.attendanceHoursPerDay : normalizedIntervals.reduce((sum, item) => sum + (item.end - item.start) / 60, 0);
-  // 周六上午上班（单休/大小周）：周六只算上午那一段，其余照休。法定节假日与调休上班日由 override 优先决定，不受这里影响。
+  // 周六上班（单休/大小周）：周六只算配置的那一段，其余照休。法定节假日与调休上班日由 override 优先决定，不受这里影响。
+  // 时段可单独配置（attendanceSaturdayMorningPeriods）；没配过就沿用旧行为——从工作日时段里取第一段。
   const saturdayMorning = settings.attendanceSaturdayMorningWorkday === true;
-  const morningIntervals = saturdayMorning ? leadingWorkIntervals(normalizedIntervals) : [];
+  const configuredSaturdayPeriods = saturdayMorning && Array.isArray(settings.attendanceSaturdayMorningPeriods)
+    ? settings.attendanceSaturdayMorningPeriods
+      .map(item => ({ start: toMinutes(item?.start), end: toMinutes(item?.end) }))
+      .filter(item => Number.isFinite(item.start) && Number.isFinite(item.end) && item.end > item.start)
+      .sort((a, b) => a.start - b.start)
+    : [];
+  if (saturdayMorning && configuredSaturdayPeriods.length > 1) {
+    // 只保留互不重叠的时段，避免配置里重复/交叠把当天的应出勤算重
+    for (let i = configuredSaturdayPeriods.length - 1; i > 0; i--) {
+      if (configuredSaturdayPeriods[i - 1].end > configuredSaturdayPeriods[i].start) configuredSaturdayPeriods.splice(i, 1);
+    }
+  }
+  const morningIntervals = saturdayMorning
+    ? (configuredSaturdayPeriods.length ? configuredSaturdayPeriods : leadingWorkIntervals(normalizedIntervals))
+    : [];
   return {
     intervals: normalizedWorkPeriods,
     intervalMinutes: normalizedIntervals,
@@ -195,6 +210,25 @@ function workIntervalMinutes(date, policy) {
 
 function isWorkDate(date, policy) {
   return workIntervalMinutes(date, policy) !== null;
+}
+
+/**
+ * 某一天的上班边界（当天第一个时段的开始、最后一个时段的结束，绝对时间戳）。
+ * 外勤这类「只发生在当天上班时间内」的申请用它判断时段是否越界；休息日返回 null。
+ */
+function workdayBoundsAt(epoch, tenant) {
+  const policy = getAttendancePolicy(tenant);
+  const date = businessDate(epoch, policy.offsetMinutes);
+  const year = Number(date.slice(0, 4));
+  if (!policy.configuredYears.has(year)) throw new Error(`请先由考勤管理员确认 ${year} 年工作日历`);
+  const intervals = workIntervalMinutes(date, policy);
+  if (!intervals) return null;
+  const dayStart = Date.UTC(Number(date.slice(0, 4)), Number(date.slice(5, 7)) - 1, Number(date.slice(8, 10))) - policy.offsetMinutes * 60000;
+  return {
+    date,
+    start: dayStart + Math.min(...intervals.map(item => item.start)) * 60000,
+    end: dayStart + Math.max(...intervals.map(item => item.end)) * 60000
+  };
 }
 
 function isWorkdayAt(epoch, tenant) {
@@ -288,6 +322,7 @@ module.exports = {
   getAttendancePolicy,
   calculateLeaveMinutes,
   isWorkdayAt,
+  workdayBoundsAt,
   businessDate,
   sanitizeUser
 };

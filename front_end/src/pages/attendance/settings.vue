@@ -117,10 +117,36 @@ const actualRuleDirty = computed(() => {
   if (!baseline) return false
   return actualRuleFields.value.some(field => Number(actualRuleDraft.value[field.key]) !== Number(baseline[field.key]))
 })
-/** 特殊情况：每周六上午算工作日（法定节假日与调休上班日除外），租户级开关，不按年度区分。 */
+/** 特殊情况：每周六算工作日（法定节假日与调休上班日除外），租户级设置，不按年度区分。 */
 const saturdayMorning = ref(false)
 const saturdayMorningPeriods = ref<{ start: string, end: string }[]>([])
 const savingSaturdayMorning = ref(false)
+/** 周六时段的可编辑草稿：起止可自己填，不再固定跟着工作时段的第一段。 */
+const saturdayStart = ref('08:00')
+const saturdayEnd = ref('12:00')
+const saturdayPeriodError = computed(() => {
+  const start = periodMinutes(saturdayStart.value)
+  const end = periodMinutes(saturdayEnd.value)
+  if (start === null || end === null) return '时间要用 HH:MM 格式'
+  if (end <= start) return '结束时间必须晚于开始时间'
+  if (end - start < 15) return '周六时段至少 15 分钟'
+  return ''
+})
+const saturdayPeriodHours = computed(() => {
+  const start = periodMinutes(saturdayStart.value)
+  const end = periodMinutes(saturdayEnd.value)
+  if (start === null || end === null || end <= start) return 0
+  const hours = (end - start) / 60
+  return Number.isInteger(hours) ? String(hours) : hours.toFixed(1)
+})
+/** 输入框里的值和已保存的值是否不同：保存按钮据此禁用，避免空保存。 */
+const saturdayPeriodDirty = computed(() => {
+  const saved = saturdayMorningPeriods.value[0]
+  const start = normalizeTime(saturdayStart.value)
+  const end = normalizeTime(saturdayEnd.value)
+  if (!saved) return Boolean(start && end)
+  return saved.start !== start || saved.end !== end
+})
 /**
  * 每天的工作时段（上午 + 下午），租户级、不按年度区分：请假折算、应出勤、实到扣减都读它。
  * 只按「两段」呈现（这是绝大多数公司的形态），想合并成一段就把中间休息去掉、起止拉通。
@@ -178,6 +204,13 @@ const actualRuleText = computed(() => {
     .join(' · ')
 })
 /** 'HH:MM' → 距零点分钟数；格式不对返回 null（不是 NaN，便于判空）。 */
+/** 把 9:00 / 09:00 统一成 09:00；格式不对返回空串（校验交给 saturdayPeriodError）。 */
+function normalizeTime(value: string): string {
+  const minutes = periodMinutes(value)
+  if (minutes === null) return ''
+  return `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`
+}
+
 function periodMinutes(value: string): number | null {
   const match = /^(\d{1,2}):(\d{2})$/.exec(String(value ?? '').trim())
   if (!match) return null
@@ -604,6 +637,7 @@ async function loadCalendar(targetYear = year.value) {
     officialStatus.value = data?.official?.status ?? ''
     saturdayMorning.value = data?.saturdayMorning?.enabled === true
     saturdayMorningPeriods.value = data?.saturdayMorning?.periods ?? []
+    syncSaturdayPeriodInputs(saturdayMorningPeriods.value)
     // 工作时段是租户级设置，同一份配置每个年度都读得到，这里只取一次当基线。
     const periods = (data?.workPeriods?.length ? data.workPeriods : [{ start: '09:00', end: '12:00' }, { start: '13:00', end: '18:00' }])
       .map(item => ({ start: item.start, end: item.end }))
@@ -628,7 +662,23 @@ function dayType(date: string) {
   return weekday === 0 || weekday === 6 ? 'holiday' : 'workday'
 }
 
-/** 周六上午上班的普通周六：国务院放假/调休与管理员单日覆盖都不涉及它，才按半天算。 */
+/** 周六时段短于正常工作日才算「半天」，整天的周六与调休上班一样标「班」。 */
+const saturdayIsHalfDay = computed(() => {
+  if (!saturdayMorning.value) return false
+  const saturdayMinutes = saturdayMorningPeriods.value.reduce((sum, item) => {
+    const start = periodMinutes(item.start)
+    const end = periodMinutes(item.end)
+    return start === null || end === null || end <= start ? sum : sum + (end - start)
+  }, 0)
+  const workdayMinutes = workPeriods.value.reduce((sum, item) => {
+    const start = periodMinutes(item.start)
+    const end = periodMinutes(item.end)
+    return start === null || end === null || end <= start ? sum : sum + (end - start)
+  }, 0)
+  return saturdayMinutes > 0 && workdayMinutes > 0 && saturdayMinutes < workdayMinutes
+})
+
+/** 按周六规则上班的普通周六：国务院放假/调休与管理员单日覆盖都不涉及它，才用周六时段。 */
 function isHalfDaySaturday(date: string) {
   if (!saturdayMorning.value) return false
   if (days.value.some(item => item.date === date)) return false
@@ -641,7 +691,7 @@ function holidayName(date: string) {
 }
 
 function dayLabel(date: string) {
-  if (isHalfDaySaturday(date)) return '周六上午上班'
+  if (isHalfDaySaturday(date)) return '周六上班'
   return dayType(date) === 'workday' ? '上班' : '休息'
 }
 
@@ -675,19 +725,37 @@ async function toggleCalendarDay(date: string) {
   }
 }
 
-/** 周六上午上班是租户级设置，影响所有年度，所以派发不带年度的失效事件。 */
-async function saveSaturdayMorning(enabled: boolean) {
+/** 把已保存的周六时段回填到输入框（没配过时用后端给的推导值）。 */
+function syncSaturdayPeriodInputs(periods: { start: string, end: string }[]) {
+  const first = periods[0]
+  saturdayStart.value = first?.start ?? '08:00'
+  saturdayEnd.value = first?.end ?? '12:00'
+}
+
+/**
+ * 周六上班是租户级设置，影响所有年度，所以派发不带年度的失效事件。
+ * 开启时把输入框里的起止时间一起存下来；关闭时只改开关，保留已配置的时段便于再打开。
+ */
+async function saveSaturdayMorning(next: boolean = saturdayMorning.value) {
+  // 按钮 / 开关都会走这里：按钮的 click 事件不能当布尔用，兜底回落到当前开关状态
+  const enabled = typeof next === 'boolean' ? next : saturdayMorning.value
   if (savingSaturdayMorning.value) return
+  if (enabled && saturdayPeriodError.value) {
+    toast.error(saturdayPeriodError.value)
+    return
+  }
   const previousEnabled = saturdayMorning.value
   const previousPeriods = saturdayMorningPeriods.value
   saturdayMorning.value = enabled
   savingSaturdayMorning.value = true
   try {
-    const result = await saveAttendanceCalendarSaturdayMorning(enabled)
-    if (result.ok === false) throw new Error(String(result.error || '保存周六上午上班失败'))
+    const period = enabled ? { start: normalizeTime(saturdayStart.value), end: normalizeTime(saturdayEnd.value) } : undefined
+    const result = await saveAttendanceCalendarSaturdayMorning(enabled, period)
+    if (result.ok === false) throw new Error(String(result.error || '保存周六上班时段失败'))
     saturdayMorningPeriods.value = result.data?.periods ?? []
+    syncSaturdayPeriodInputs(saturdayMorningPeriods.value)
     window.dispatchEvent(new CustomEvent('attendance-calendar-updated'))
-    toast.success(enabled ? '周六上午已按工作日计' : '周六上午不再计入工作日')
+    toast.success(enabled ? `周六已按工作日计（${saturdayMorningPeriods.value.map(item => `${item.start}–${item.end}`).join('、')}）` : '周六不再计入工作日')
   }
   catch (error) {
     saturdayMorning.value = previousEnabled
@@ -713,8 +781,9 @@ async function saveWorkPeriods() {
     const periods = result.data?.periods?.length ? result.data.periods : previous
     workPeriods.value = periods.map(item => ({ start: item.start, end: item.end }))
     workPeriodsBaseline.value = workPeriods.value.map(item => ({ ...item }))
-    // 周六上午是从工作时段里切出来的，改了起止时间它也会跟着变
+    // 没单独配置过周六时段的租户，周六时段仍然从工作时段里推导，改完要跟着刷新草稿
     saturdayMorningPeriods.value = result.data?.saturdayMorning?.periods ?? saturdayMorningPeriods.value
+    syncSaturdayPeriodInputs(saturdayMorningPeriods.value)
     window.dispatchEvent(new CustomEvent('attendance-calendar-updated'))
     toast.success(`工作时段已更新为 ${workPeriods.value.map(item => `${item.start}–${item.end}`).join('、')}`)
   }
@@ -1073,11 +1142,11 @@ onMounted(() => { void applyRouteView() })
       <div class="flex flex-wrap items-center gap-x-5 gap-y-2 border-y py-3 text-xs text-muted-foreground">
         <span class="inline-flex items-center gap-1.5"><span class="inline-flex size-5 items-center justify-center rounded bg-rose-50 font-semibold text-rose-700 dark:bg-rose-950/50 dark:text-rose-300">休</span>休息日</span>
         <span class="inline-flex items-center gap-1.5"><span class="inline-flex size-5 items-center justify-center rounded bg-sky-50 font-semibold text-sky-700 dark:bg-sky-950/50 dark:text-sky-300">班</span>周末调休上班</span>
-        <span v-if="saturdayMorning" class="inline-flex items-center gap-1.5"><span class="inline-flex size-5 items-center justify-center rounded bg-sky-50 font-semibold text-sky-700 dark:bg-sky-950/50 dark:text-sky-300">半</span>周六上午上班</span>
+        <span v-if="saturdayMorning" class="inline-flex items-center gap-1.5"><span class="inline-flex size-5 items-center justify-center rounded bg-sky-50 font-semibold text-sky-700 dark:bg-sky-950/50 dark:text-sky-300">{{ saturdayIsHalfDay ? '半' : '班' }}</span>周六上班</span>
         <span v-if="officialHolidayCount" class="sm:ml-auto">国务院安排：{{ officialHolidayCount }} 个假期日 · {{ officialWorkdayCount }} 个调休工作日</span>
         <span v-else-if="officialStatus === 'unpublished'" class="sm:ml-auto">{{ year }} 年国务院安排尚未公布，法定节假日与调休上班日暂未知</span>
         <span v-else-if="officialStatus === 'unavailable'" class="sm:ml-auto">未能在线获取 {{ year }} 年国务院安排，法定节假日与调休上班日暂未知</span>
-        <span v-else class="sm:ml-auto">{{ saturdayMorning ? '按周一至周五上班、周六上午上班' : '按周一至周五上班、周末休息' }}</span>
+        <span v-else class="sm:ml-auto">{{ saturdayMorning ? '按周一至周五上班、周六按规则上班' : '按周一至周五上班、周末休息' }}</span>
         <span v-if="calendarSaving" class="basis-full text-primary sm:basis-auto">正在保存 {{ savingCalendarDate }}…</span>
       </div>
       <section class="space-y-2 rounded-lg border px-3 py-2.5">
@@ -1090,7 +1159,7 @@ onMounted(() => { void applyRouteView() })
         <dl class="grid grid-cols-1 gap-x-6 gap-y-1.5 text-sm sm:grid-cols-[7rem_minmax(0,1fr)]">
           <dt class="text-muted-foreground">工作时间</dt>
           <dd class="tabular-nums">{{ workPeriodsText }}<span class="ml-1 text-xs text-muted-foreground">（一天 {{ workHoursPerDay }} 小时）</span></dd>
-          <dt class="text-muted-foreground">周六上午</dt>
+          <dt class="text-muted-foreground">周六上班</dt>
           <dd>{{ saturdayMorning ? `按工作日计，计入 ${saturdayMorningPeriods.map(item => `${item.start}–${item.end}`).join('、')}` : '不计工作日' }}</dd>
           <dt class="text-muted-foreground">实到扣减</dt>
           <dd class="text-xs leading-5">{{ actualRuleText }}<span class="ml-1 text-muted-foreground">（1 个工作日 = {{ actualRuleDayHours }} 小时）</span></dd>
@@ -1131,7 +1200,7 @@ onMounted(() => { void applyRouteView() })
                   v-if="isHalfDaySaturday(date) || dayType(date) === 'holiday' || (new Date(`${date}T00:00:00.000Z`).getUTCDay() % 6 === 0 && dayType(date) === 'workday')"
                   class="absolute right-0.5 top-0.5 text-[9px] font-bold leading-none"
                   :class="dayType(date) === 'holiday' && !isHalfDaySaturday(date) ? 'text-rose-700 dark:text-rose-300' : 'text-sky-700 dark:text-sky-300'"
-                >{{ isHalfDaySaturday(date) ? '半' : (dayType(date) === 'holiday' ? '休' : '班') }}</span>
+                >{{ isHalfDaySaturday(date) && saturdayIsHalfDay ? '半' : (dayType(date) === 'holiday' ? '休' : '班') }}</span>
               </button>
             </template>
           </div>
@@ -1153,26 +1222,47 @@ onMounted(() => { void applyRouteView() })
 
         <div class="space-y-4">
           <section class="space-y-2 rounded-md border px-3 py-2.5">
-            <div class="flex items-center gap-x-3 gap-y-1">
-              <Switch
-                id="attendance-saturday-morning"
-                :model-value="saturdayMorning"
-                :disabled="savingSaturdayMorning || calendarLoading || !calendarLoadSucceeded"
-                @update:model-value="saveSaturdayMorning"
-              />
-              <label for="attendance-saturday-morning" class="text-sm">周六上午按工作日计</label>
+            <div class="flex items-start justify-between gap-x-4 gap-y-2">
+              <div class="min-w-0 flex-1">
+                <div class="flex items-center gap-x-3 gap-y-1">
+                  <Switch
+                    id="attendance-saturday-morning"
+                    :model-value="saturdayMorning"
+                    :disabled="savingSaturdayMorning || calendarLoading || !calendarLoadSucceeded"
+                    @update:model-value="saveSaturdayMorning"
+                  />
+                  <label for="attendance-saturday-morning" class="text-sm">周六按工作日计</label>
+                </div>
+                <p class="mt-0.5 text-xs text-muted-foreground">
+                  {{ saturdayMorning ? '每周六只按下方时段计入工作，法定节假日与调休上班日除外' : '当前不计入，法定节假日与调休上班日除外' }}
+                  <span v-if="savingSaturdayMorning" class="text-primary">正在保存…</span>
+                </p>
+              </div>
+              <Button
+                size="sm"
+                variant="outline"
+                class="shrink-0"
+                :disabled="savingSaturdayMorning || !saturdayMorning || !!saturdayPeriodError || !saturdayPeriodDirty"
+                @click="saveSaturdayMorning(saturdayMorning)"
+              >{{ savingSaturdayMorning ? '保存中…' : '保存' }}</Button>
             </div>
-            <p class="text-xs text-muted-foreground">
-              {{ saturdayMorning ? `每周六计入 ${saturdayMorningPeriods.map(item => `${item.start}–${item.end}`).join('、')}（从工作时间里切出）` : '当前不计入，法定节假日与调休上班日除外' }}
-              <span v-if="savingSaturdayMorning" class="text-primary">正在保存…</span>
-            </p>
+            <div v-if="saturdayMorning" class="flex flex-wrap items-center gap-x-3 gap-y-2">
+              <div class="flex items-center gap-2 text-xs">
+                <span class="text-muted-foreground">开始</span>
+                <Input v-model="saturdayStart" class="h-8 w-20 text-center tabular-nums" placeholder="08:00" maxlength="5" inputmode="numeric" aria-label="周六开始时间" :disabled="savingSaturdayMorning" />
+                <span class="text-muted-foreground">至</span>
+                <Input v-model="saturdayEnd" class="h-8 w-20 text-center tabular-nums" placeholder="12:00" maxlength="5" inputmode="numeric" aria-label="周六结束时间" :disabled="savingSaturdayMorning" />
+              </div>
+              <span class="text-xs text-muted-foreground">合计 {{ saturdayPeriodHours }} 小时</span>
+            </div>
+            <p v-if="saturdayPeriodError" class="text-xs text-destructive">{{ saturdayPeriodError }}</p>
           </section>
 
           <section class="space-y-2 rounded-md border px-3 py-2.5">
             <div class="flex items-start justify-between gap-x-4 gap-y-2">
               <div class="min-w-0 flex-1">
                 <h3 class="text-sm font-medium">工作时间</h3>
-                <p class="mt-0.5 text-xs text-muted-foreground">一天合计 {{ workHoursPerDay }} 小时。改这里的起止时间，周六上午时段会跟着变。</p>
+                <p class="mt-0.5 text-xs text-muted-foreground">一天合计 {{ workHoursPerDay }} 小时。周六的时段在上方单独设置。</p>
               </div>
               <Button size="sm" variant="outline" class="shrink-0" :disabled="savingWorkPeriods || !workPeriodsDirty || !!workPeriodsError" @click="saveWorkPeriods">{{ savingWorkPeriods ? '保存中…' : '保存' }}</Button>
             </div>

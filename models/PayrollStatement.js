@@ -31,7 +31,25 @@ const welfareItemSchema = new mongoose.Schema({
   amountCents: { type: Number, required: true, min: 0 },
 }, { _id: false });
 
-const componentsSchema = new mongoose.Schema(moneyFields, { _id: false, id: false });
+const componentsSchema = new mongoose.Schema({
+  ...moneyFields,
+  /**
+   * 专项附加扣除：只减个税应纳税所得额，不从实发工资里扣。
+   * **刻意不给 min: 0** —— 填负数表示当期冲回多计的扣除（校验上限在 validatePayrollComponents）。
+   * 这里存的是 6 个项目的**合计**，分项见 draft/publishedRevision 的 additionalDeductionItems。
+   */
+  specialAdditionalDeductionCents: { type: Number, default: 0 },
+}, { _id: false, id: false });
+
+/**
+ * 专项附加扣除的分项：一个法定项目一条（子女教育 / 继续教育 / 住房贷款利息 / 住房租金 /
+ * 赡养老人 / 3岁以下婴幼儿照护），金额合计必须等于 components.specialAdditionalDeductionCents。
+ * 与节日福利明细同构（明细 + 合计），区别是金额允许负数（当期冲回）。
+ */
+const additionalDeductionItemSchema = new mongoose.Schema({
+  key: { type: String, required: true, maxlength: 40 },
+  amountCents: { type: Number, required: true },
+}, { _id: false });
 const totalsSchema = new mongoose.Schema({
   incomeSubtotalCents: { type: Number, required: true, min: 0 },
   employerContributionCents: { type: Number, required: true, min: 0 },
@@ -55,6 +73,8 @@ const publishedRevisionSchema = new mongoose.Schema({
   totals: { type: totalsSchema, required: true },
   // 与 components.welfareCents 配套的节日明细，随版本一起冻结，撤回后仍能看到当时发了哪些节日。
   welfareItems: { type: [welfareItemSchema], default: [] },
+  // 与 components.specialAdditionalDeductionCents 配套的分项，同样随版本冻结
+  additionalDeductionItems: { type: [additionalDeductionItemSchema], default: [] },
   publishedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
   publishedAt: { type: Date, required: true },
 }, { _id: false });
@@ -92,6 +112,8 @@ const schema = new mongoose.Schema({
     totals: { type: totalsSchema, default: undefined },
     // 草稿阶段的节日福利明细；金额合计必须等于 draft.components.welfareCents。
     welfareItems: { type: [welfareItemSchema], default: [] },
+    // 草稿阶段的专项附加扣除分项；金额合计必须等于 draft.components.specialAdditionalDeductionCents。
+    additionalDeductionItems: { type: [additionalDeductionItemSchema], default: [] },
     updatedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
     updatedAt: Date,
   },

@@ -7,6 +7,7 @@ import {
   payrollEmployeeDeductionKeys,
   payrollEmployerContributionKeys,
   payrollIncomeKeys,
+  payrollTaxOnlyKeys,
   payrollTotalsLabels,
 } from '@/constants/payroll-fields'
 import type { PayrollComponents, PayrollTotals } from '@/services/api/payroll.api'
@@ -59,6 +60,8 @@ const incomeRows = computed(() => rowsOf(payrollIncomeKeys))
 const leaveRows = computed(() => rowsOf(payrollAttendanceDeductionKeys))
 const personalRows = computed(() => rowsOf(payrollEmployeeDeductionKeys))
 const employerRows = computed(() => rowsOf(payrollEmployerContributionKeys))
+/** 计税扣除（专项附加扣除）：只减应纳税所得额，不减实发，所以单独一节、不并入「个人扣款」。 */
+const taxRows = computed(() => rowsOf(payrollTaxOnlyKeys))
 
 /** 纸头下方只留工号与部门；姓名已进标题，发布日期不再印在小票上。 */
 const metaRows = computed(() => [
@@ -126,6 +129,15 @@ const metaRows = computed(() => [
         <span>{{ payrollTotalsLabels.payableBeforePersonalDeductionsCents }}</span>
         <span class="receipt-leader" />
         <span class="receipt-amount">{{ formatCents(totals?.payableBeforePersonalDeductionsCents) }}</span>
+      </div>
+
+      <div class="receipt-rule" />
+
+      <p class="receipt-section">计税扣除（减应纳税所得额，不减实发）</p>
+      <div v-for="row in taxRows" :key="row.key" class="receipt-line">
+        <span class="receipt-quiet">{{ row.label }}</span>
+        <span class="receipt-leader" />
+        <span class="receipt-amount">{{ formatCents(row.value) }}</span>
       </div>
 
       <div class="receipt-rule" />

@@ -10,6 +10,7 @@ const { hasAttendanceRole, calculateLeaveMinutes, getAttendancePolicy } = requir
 const { filterRealEmployees, isTestAccount } = require('../../utils/test-account');
 const { isTopLeaderTitle } = require('../../utils/user-title');
 const { readActualRule, validateActualRule, dailyWorkMinutes, isActualManual, computeSuggestedActualMinutes, ACTUAL_RULE_FIELDS, APPEAL_TYPES, APPEAL_TYPE_LABELS, APPEAL_OFFSET_FIELDS, DEFAULT_DAY_MINUTES } = require('../../utils/attendance-ledger-actual');
+const secrets = require('../../config/secrets');
 
 const OFFSET_MS = 8 * 60 * 60 * 1000;
 const activeMutationTokens = new Set();
@@ -194,7 +195,10 @@ function emptyAttendanceAggregate() {
   return {
     leaveMinutesByType: Object.fromEntries(LEAVE_TYPES.map(type => [type, 0])),
     overtimeApprovedMinutes: 0, overtimeCompTimeMinutes: 0, overtimePayMinutes: 0, overtimeUncompensatedMinutes: 0,
-    fieldworkApprovedMinutes: 0, requiresLeaveReconciliation: false
+    fieldworkApprovedMinutes: 0,
+    // 外勤只做统计，不参与实到 / 旷工推导（外勤是上班时间外出，不算缺勤也不算请假）
+    outingApprovedMinutes: 0,
+    requiresLeaveReconciliation: false
   };
 }
 
@@ -288,6 +292,7 @@ function aggregateApprovedRequests(requests, month) {
         if (request.compensation === 'overtime_pay') aggregate.overtimePayMinutes += minutes;
         if (request.compensation === 'none') aggregate.overtimeUncompensatedMinutes += minutes;
       } else if (request.type === 'fieldwork') aggregate.fieldworkApprovedMinutes += minutes;
+      else if (request.type === 'outing') aggregate.outingApprovedMinutes += minutes;
     }
   }
   return stats;
@@ -541,6 +546,7 @@ async function buildRows(req, month, scope, ledger) {
       // 待审批（未批完）的申请：只做提示，不并入上面任何「已批」口径，也不参与实到
       pendingOvertimeMinutes: pending.overtimeApprovedMinutes,
       pendingFieldworkMinutes: pending.fieldworkApprovedMinutes,
+      pendingOutingMinutes: pending.outingApprovedMinutes,
       pendingLeaveMinutes: Object.values(pending.leaveMinutesByType).reduce((sum, minutes) => sum + minutes, 0),
       pendingLeaveUnreconciled: pending.requiresLeaveReconciliation === true
     });
@@ -554,12 +560,12 @@ function stripPersonLabels(rows) {
 }
 
 function sumRows(rows) {
-  const totals = { expectedMinutes: 0, leaveMinutesByType: Object.fromEntries(LEAVE_TYPES.map(type => [type, 0])), overtimeApprovedMinutes: 0, overtimeCompTimeMinutes: 0, overtimePayMinutes: 0, overtimeUncompensatedMinutes: 0, fieldworkApprovedMinutes: 0, actualMinutes: null, confirmedCount: 0, pendingCount: 0, noBasisCount: 0, requiresLeaveReconciliationCount: 0 };
+  const totals = { expectedMinutes: 0, leaveMinutesByType: Object.fromEntries(LEAVE_TYPES.map(type => [type, 0])), overtimeApprovedMinutes: 0, overtimeCompTimeMinutes: 0, overtimePayMinutes: 0, overtimeUncompensatedMinutes: 0, fieldworkApprovedMinutes: 0, outingApprovedMinutes: 0, actualMinutes: null, confirmedCount: 0, pendingCount: 0, noBasisCount: 0, requiresLeaveReconciliationCount: 0 };
   let actualTotal = 0, actualCount = 0;
   for (const row of rows) {
     totals.expectedMinutes += row.expectedMinutes || 0;
     for (const type of LEAVE_TYPES) totals.leaveMinutesByType[type] += row.leaveMinutesByType?.[type] || 0;
-    for (const key of ['overtimeApprovedMinutes', 'overtimeCompTimeMinutes', 'overtimePayMinutes', 'overtimeUncompensatedMinutes', 'fieldworkApprovedMinutes']) totals[key] += row[key] || 0;
+    for (const key of ['overtimeApprovedMinutes', 'overtimeCompTimeMinutes', 'overtimePayMinutes', 'overtimeUncompensatedMinutes', 'fieldworkApprovedMinutes', 'outingApprovedMinutes']) totals[key] += row[key] || 0;
     if (row.actualMinutes !== null && row.actualMinutes !== undefined) { actualTotal += row.actualMinutes; actualCount++; }
     if (row.confirmationState === 'confirmed') totals.confirmedCount++;
     else if (row.confirmationState === 'no_basis') totals.noBasisCount++;
@@ -645,10 +651,17 @@ exports.saveRow = async (req, res) => {
     if (!isMonthAdmin(req.user)) return err(res, 403, '仅公司主账号或考勤管理员可确认月度台账');
     const monthValue = req.body?.month, month = parseMonth(monthValue), employeeId = req.params.employeeId;
     if (!month || !mongoose.Types.ObjectId.isValid(employeeId)) return err(res, 400, '月份或员工编号无效');
+    const confirmationEnabled = isLedgerConfirmationEnabled();
     const { actualMinutes, confirmationState, note = '', version, actualMinutesSource } = req.body || {};
-    if (!Number.isInteger(version) || !['confirmed', 'no_basis'].includes(confirmationState) || typeof note !== 'string' || note.length > 2000) return err(res, 400, '台账确认内容无效');
+    // 未启用「确认状态」时没有待确认/无依据可选：填了实到就是已确认，没填就是还没填
+    if (!confirmationEnabled && !['pending', 'confirmed'].includes(confirmationState)) {
+      return err(res, 400, '当前未启用「确认状态」，只能填写实到与说明');
+    }
+    if (!Number.isInteger(version) || !['pending', 'confirmed', 'no_basis'].includes(confirmationState) || typeof note !== 'string' || note.length > 2000) return err(res, 400, '台账确认内容无效');
     if (actualMinutesSource !== undefined && !['auto', 'manual'].includes(actualMinutesSource)) return err(res, 400, '实到来源无效');
     if (confirmationState === 'confirmed' && (!Number.isInteger(actualMinutes) || actualMinutes < 0)) return err(res, 400, '确认实到时必须填写非负整数分钟数');
+    // 退回待确认：实到要清空，否则「待确认」还挂着旧数字，和下拉里的状态自相矛盾
+    if (confirmationState === 'pending' && actualMinutes !== null) return err(res, 400, '退回待确认时实到分钟数必须为空');
     if (confirmationState === 'no_basis' && actualMinutes !== null) return err(res, 400, '无实到依据时实际分钟数必须为空');
     if (confirmationState === 'no_basis' && !note.trim()) return err(res, 400, '无实到依据时必须填写原因');
     mutationLock = await acquireMonthMutationLock(req.tenantId, monthValue);
@@ -665,15 +678,20 @@ exports.saveRow = async (req, res) => {
     if (confirmationState === 'confirmed' && actualMinutesSource === 'auto') {
       row.expectedMinutes = await expectedMinutesFor(month.start, month.end, req.tenant);
     }
-    row.actualMinutes = actualMinutes;
-    /**
-     * 「采用系统建议值」必须与规则此刻的输出对得上，才记成 auto（以后跟着重算）。
-     * 对不上就记人工——哪怕前端传了 auto，也不会把人工改过的值悄悄变成可覆盖。
-     */
-    const suggestion = confirmationState === 'confirmed' && actualMinutesSource === 'auto'
-      ? await actualSuggestionFor(row, month, req.tenantId, req.tenant)
-      : null;
-    row.actualMinutesSource = suggestion && suggestion.minutes !== null && suggestion.minutes === actualMinutes ? 'auto' : 'manual';
+    row.actualMinutes = confirmationState === 'confirmed' ? actualMinutes : null;
+    if (confirmationState === 'confirmed') {
+      /**
+       * 「采用系统建议值」必须与规则此刻的输出对得上，才记成 auto（以后跟着重算）。
+       * 对不上就记人工——哪怕前端传了 auto，也不会把人工改过的值悄悄变成可覆盖。
+       */
+      const suggestion = actualMinutesSource === 'auto'
+        ? await actualSuggestionFor(row, month, req.tenantId, req.tenant)
+        : null;
+      row.actualMinutesSource = suggestion && suggestion.minutes !== null && suggestion.minutes === actualMinutes ? 'auto' : 'manual';
+    } else {
+      // 无依据沿用原来的「人工」标记；退回待确认时不留来源（它还没有实到值）
+      row.actualMinutesSource = confirmationState === 'no_basis' ? 'manual' : undefined;
+    }
     row.confirmationState = confirmationState;
     row.note = note.trim();
     row.version = (row.version || 0) + 1;
@@ -689,6 +707,15 @@ exports.saveRow = async (req, res) => {
     if (mutationLock) await releaseMonthMutationLock(req.tenantId, mutationLock).catch(() => {});
   }
 };
+
+/**
+ * 台账「确认状态」是否启用：默认关闭。
+ * 关闭时不展示确认状态、不能逐行确认实到，结账也不检查确认情况（只冻结当月快照）。
+ * 用 .env 的 ENABLE_ATTENDANCE_LEDGER_CONFIRMATION=true 打开。
+ */
+function isLedgerConfirmationEnabled() {
+  return secrets.ledgerConfirmation === true;
+}
 
 /** 导入的考勤记录字段：单位都是**次数**；未提供的字段不动，避免把已确认的内容清空。 */
 const IMPORT_COUNT_FIELDS = ['lateWithin10', 'lateOver10', 'lateTotal', 'earlyLeave', 'noClockRecord'];
@@ -846,11 +873,14 @@ exports.closeMonth = async (req, res) => {
     if (ledger.status === 'closed') return err(res, 409, '该月份已结账');
     if (ledger.version !== req.body.version) return err(res, 409, '台账已被其他管理员修改，请刷新重试');
     const ledgerRows = await buildRows(req, parsedMonth, 'company', ledger);
-    const incomplete = ledgerRows.filter(row => row.confirmationState === 'pending' ||
-      (row.confirmationState === 'confirmed' && (!Number.isInteger(row.actualMinutes) || row.actualMinutes < 0)) ||
-      (row.confirmationState === 'no_basis' && (!row.note.trim() || row.actualMinutes !== null)) ||
-      row.requiresLeaveReconciliation);
-    if (incomplete.length) return err(res, 409, `尚有 ${incomplete.length} 条台账待确认或请假需对账，不能结账`);
+    // 未启用「确认状态」时没有待确认的概念：只冻结当月快照，不再拦截结账
+    if (isLedgerConfirmationEnabled()) {
+      const incomplete = ledgerRows.filter(row => row.confirmationState === 'pending' ||
+        (row.confirmationState === 'confirmed' && (!Number.isInteger(row.actualMinutes) || row.actualMinutes < 0)) ||
+        (row.confirmationState === 'no_basis' && (!row.note.trim() || row.actualMinutes !== null)) ||
+        row.requiresLeaveReconciliation);
+      if (incomplete.length) return err(res, 409, `尚有 ${incomplete.length} 条台账待确认或请假需对账，不能结账`);
+    }
     const snapshot = { rows: ledgerRows, totals: sumRows(ledgerRows), version: ledger.version };
     ledger.closedSnapshot = snapshot;
     ledger.status = 'closed';
@@ -909,6 +939,7 @@ function sumMonthlyStatistics(byMonth) {
     overtimePayMinutes: 0,
     overtimeUncompensatedMinutes: 0,
     fieldworkApprovedMinutes: 0,
+    outingApprovedMinutes: 0,
     actualMinutes: null,
     confirmedCount: 0,
     pendingCount: 0,
@@ -921,7 +952,7 @@ function sumMonthlyStatistics(byMonth) {
     const monthly = item.totals;
     totals.expectedMinutes += monthly.expectedMinutes || 0;
     for (const type of LEAVE_TYPES) totals.leaveMinutesByType[type] += monthly.leaveMinutesByType?.[type] || 0;
-    for (const key of ['overtimeApprovedMinutes', 'overtimeCompTimeMinutes', 'overtimePayMinutes', 'overtimeUncompensatedMinutes', 'fieldworkApprovedMinutes', 'confirmedCount', 'pendingCount', 'noBasisCount', 'requiresLeaveReconciliationCount']) totals[key] += monthly[key] || 0;
+    for (const key of ['overtimeApprovedMinutes', 'overtimeCompTimeMinutes', 'overtimePayMinutes', 'overtimeUncompensatedMinutes', 'fieldworkApprovedMinutes', 'outingApprovedMinutes', 'confirmedCount', 'pendingCount', 'noBasisCount', 'requiresLeaveReconciliationCount']) totals[key] += monthly[key] || 0;
     if (monthly.actualMinutes === null || monthly.actualMinutes === undefined) hasUnknownActual = true;
     else actualMinutes += monthly.actualMinutes;
   }
@@ -980,6 +1011,387 @@ exports.getStatistics = async (req, res) => {
   }
 };
 
+/** 台账行里的请假分钟合计（按类型分开存）。 */
+function leaveMinutesOf(row) {
+  return Object.values(row.leaveMinutesByType || {}).reduce((sum, minutes) => sum + (Number(minutes) || 0), 0);
+}
+
+/**
+ * 次数类字段：取当前最新值 —— 导入过就用导入值，没导入过按 0。
+ * 统计表不做「等导入 / 等确认」的门槛，和用户要求一致：看到的就是此刻最新的数。
+ */
+function importedCount(row, field) {
+  const value = Number(row[field]);
+  return Number.isInteger(value) && value >= 0 ? value : 0;
+}
+
+/**
+ * 单月单人统计：台账行 + 当月已批的出差 / 外勤申请单。
+ * 口径：
+ *  - 工作比率 = 实到 ÷ 应出勤
+ *  - 旷工 = 规则建议值 − 实到（建议值已经扣过请假与迟到/早退/无打卡）
+ *  - 迟到 / 早退 = 导入次数 − 已批申述核减
+ * null 一律表示「未知」（还没导入 / 还没确认），不要渲染成 0。
+ */
+function buildPersonMonthStats({ row, fieldworkDays, outingMinutes }) {
+  const expectedMinutes = Number.isInteger(row.expectedMinutes) ? row.expectedMinutes : null;
+  const confirmedMinutes = row.confirmationState === 'confirmed' && Number.isInteger(row.actualMinutes) ? row.actualMinutes : null;
+  const suggestedMinutes = Number.isInteger(row.suggestedActualMinutes) ? row.suggestedActualMinutes : null;
+  // 实际出勤取当前最新值：确认过用确认值，还没确认就用系统算出来的建议值（台账页也是这么提示的）
+  const actualMinutes = confirmedMinutes !== null ? confirmedMinutes : suggestedMinutes;
+  const absenceMinutes = actualMinutes !== null && suggestedMinutes !== null && !row.requiresLeaveReconciliation
+    ? Math.max(0, suggestedMinutes - actualMinutes)
+    : null;
+  const appeal = row.appealApprovedCounts || {};
+  const lateRaw = importedCount(row, 'lateTotal');
+  const earlyRaw = importedCount(row, 'earlyLeave');
+  const lateOffset = (Number(appeal.lateWithin10) || 0) + (Number(appeal.lateOver10) || 0);
+  const lateCount = lateRaw === null ? null : Math.max(0, lateRaw - lateOffset);
+  const earlyLeaveCount = earlyRaw === null ? null : Math.max(0, earlyRaw - (Number(appeal.earlyLeave) || 0));
+  const leaveMinutes = leaveMinutesOf(row);
+  // 全勤：整月无请假、实际出勤不少于应出勤（这一条同时排除了旷工），且没有迟到/早退。
+  // 按当前值判断：还没确认的月份用系统建议值，等导入/确认后自然跟着校正。
+  const fullAttendance = expectedMinutes !== null && expectedMinutes > 0 && actualMinutes !== null && actualMinutes >= expectedMinutes &&
+    leaveMinutes === 0 && lateCount === 0 && earlyLeaveCount === 0;
+  return {
+    expectedMinutes,
+    actualMinutes,
+    lateCount,
+    earlyLeaveCount,
+    absenceMinutes,
+    overtimeMinutes: Number(row.overtimeApprovedMinutes) || 0,
+    fieldworkDays: Number(fieldworkDays) || 0,
+    outingMinutes: Number(outingMinutes) || 0,
+    leaveMinutes,
+    workRatio: actualMinutes !== null && expectedMinutes > 0 ? Math.round((actualMinutes / expectedMinutes) * 1000) / 10 : null,
+    fullAttendance,
+  };
+}
+
+/**
+ * 年统计：把同一个人在 12 个月里的数加起来。
+ * 实到 / 旷工 / 工作比率只要有一个月未知就整年按未知处理，否则会给出偏低的比率；
+ * 迟到 / 早退次数只合计「有导入记录」的月份，一天都没导入时是 null。
+ */
+function summarizePersonMonths(months) {
+  const sum = key => months.reduce((total, item) => total + (Number(item[key]) || 0), 0);
+  const workMonths = months.filter(item => Number(item.expectedMinutes) > 0);
+  const expectedMinutes = sum('expectedMinutes');
+  const actualMinutes = workMonths.some(item => item.actualMinutes === null) ? null : sum('actualMinutes');
+  const absenceMinutes = workMonths.some(item => item.absenceMinutes === null) ? null : sum('absenceMinutes');
+  const countOf = key => months.reduce((total, item) => total + (Number(item[key]) || 0), 0);
+  // 年度全勤 = 每个有应出勤的月份都是全勤（有一个月算不出来也不给）
+  const fullAttendance = workMonths.length > 0 && workMonths.every(item => item.fullAttendance === true);
+  return {
+    expectedMinutes,
+    actualMinutes,
+    lateCount: countOf('lateCount'),
+    earlyLeaveCount: countOf('earlyLeaveCount'),
+    absenceMinutes,
+    overtimeMinutes: sum('overtimeMinutes'),
+    fieldworkDays: sum('fieldworkDays'),
+    outingMinutes: sum('outingMinutes'),
+    leaveMinutes: sum('leaveMinutes'),
+    workRatio: actualMinutes !== null && expectedMinutes > 0 ? Math.round((actualMinutes / expectedMinutes) * 1000) / 10 : null,
+    fullAttendance,
+  };
+}
+
+/**
+ * 考勤模块从 2026-10 开始试运行：早于这个月份的统计没有意义，不展示。
+ * 之后年份按完整 12 个月展示。租户可用 settings.attendanceStartMonth 覆盖（'YYYY-MM'）。
+ */
+const DEFAULT_ATTENDANCE_START_MONTH = '2026-10';
+
+function attendanceStartMonth(tenant) {
+  const configured = tenant?.settings?.attendanceStartMonth;
+  return typeof configured === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(configured) ? configured : DEFAULT_ATTENDANCE_START_MONTH;
+}
+
+/**
+ * 按人统计（月 / 年）：给台账页「统计」下拉用的明细表。
+ * 与明细台账同源：已结账月份读快照，开放月份按当前规则重算；出差天数与外勤时长来自已批申请单。
+ */
+exports.getPersonStatistics = async (req, res) => {
+  try {
+    if (!requireLedgerIdentity(req, res)) return;
+    const period = req.query.period || 'month';
+    const value = req.query.value;
+    const scope = req.query.scope || 'mine';
+    if (!['mine', 'team', 'company'].includes(scope)) return err(res, 400, 'scope 仅支持 mine、team 或 company');
+    let months;
+    if (period === 'month') {
+      if (!parseMonth(value)) return err(res, 400, '月份格式应为 YYYY-MM');
+      months = [value];
+    } else if (period === 'year' && typeof value === 'string' && /^\d{4}$/.test(value) && Number(value) >= 2000 && Number(value) <= 2200) {
+      months = Array.from({ length: 12 }, (_, index) => `${value}-${String(index + 1).padStart(2, '0')}`);
+    } else return err(res, 400, '统计周期或值无效');
+
+    const users = await getScopedUsers(req, scope);
+    const allowedIds = new Set(users.map(user => String(user._id)));
+    let dayMinutes = DEFAULT_DAY_MINUTES;
+    try { dayMinutes = dailyWorkMinutes(getAttendancePolicy(req.tenant)); } catch { /* 工作时段配置异常时退回默认日时长 */ }
+    const people = new Map(users.map(user => [String(user._id), {
+      employeeId: user._id,
+      name: user.profile?.name || user.userid || '',
+      department: user.department || '',
+      months: []
+    }]));
+
+    // 只列「考勤启用之后、且已经走到」的月份：启用前的月份没有意义，未来月份也还没数据
+    const startMonth = attendanceStartMonth(req.tenant);
+    const shiftedNow = new Date(Date.now() + OFFSET_MS);
+    const currentMonth = `${shiftedNow.getUTCFullYear()}-${String(shiftedNow.getUTCMonth() + 1).padStart(2, '0')}`;
+    for (const monthValue of months) {
+      if (monthValue < startMonth || monthValue > currentMonth) continue;
+      const month = parseMonth(monthValue);
+      const savedLedger = await AttendanceMonthLedger.findOne({ tenantId: req.tenantId, month: monthValue });
+      const ledger = savedLedger || { status: 'open', version: 0, rows: [], closedSnapshot: null };
+      let rows;
+      if (ledger.status === 'closed' && ledger.closedSnapshot?.rows) {
+        rows = ledger.closedSnapshot.rows.filter(row => allowedIds.has(String(row.employeeId)));
+      } else rows = await buildRows(req, month, scope, ledger);
+
+      // 出差天数与外勤时长不在台账行里，按当月已批申请单折算
+      const requests = await AttendanceRequest.find({
+        tenantId: req.tenantId,
+        status: 'approved',
+        type: { $in: ['fieldwork', 'outing'] },
+        startAt: { $lt: month.end },
+        endAt: { $gt: month.start }
+      }).lean();
+      const fieldworkDays = new Map();
+      const outingMinutes = new Map();
+      for (const request of requests) {
+        const id = String(request.applicantId);
+        if (!allowedIds.has(id)) continue;
+        if (request.type === 'fieldwork') {
+          fieldworkDays.set(id, (fieldworkDays.get(id) || 0) + fieldworkDaysInMonth(request, month));
+        } else {
+          const minutes = Math.max(0, Math.round((Math.min(request.endAt.getTime(), month.end) - Math.max(request.startAt.getTime(), month.start)) / 60000));
+          outingMinutes.set(id, (outingMinutes.get(id) || 0) + minutes);
+        }
+      }
+
+      for (const row of rows) {
+        const id = String(row.employeeId);
+        const person = people.get(id);
+        if (!person) continue;
+        person.months.push({
+          month: monthValue,
+          ...buildPersonMonthStats({ row, fieldworkDays: fieldworkDays.get(id) || 0, outingMinutes: outingMinutes.get(id) || 0 })
+        });
+      }
+    }
+
+    const data = [...people.values()]
+      .filter(person => person.months.length)
+      .map(person => ({ ...person, ...summarizePersonMonths(person.months) }));
+    return res.json({ ok: true, data: { period, value, scope, dayMinutes, people: data } });
+  } catch (error) {
+    if (error.status) return err(res, error.status, error.message, error.code);
+    if (/工作日历|工作时段配置/.test(error.message || '')) return err(res, 400, error.message);
+    console.error('attendance person statistics read failed:', error);
+    return err(res, 500, '读取考勤统计失败');
+  }
+};
+
+/**
+ * 单人当月明细：给台账页每个人的「明细」弹窗用。
+ * 含三块：① 申请明细（请假/加班/出差/外勤/申述，带日期）；② 导入的迟到/早退/无打卡次数（只到月，导入表就是按月次数）；
+ * ③ 汇总口径（应出勤/实到/请假/加班/出差天数/外勤时长/旷工）。
+ */
+exports.getPersonDetail = async (req, res) => {
+  try {
+    if (!requireLedgerIdentity(req, res)) return;
+    const monthValue = req.query.month;
+    const employeeId = req.query.employeeId;
+    const scope = req.query.scope || 'mine';
+    if (!parseMonth(monthValue) || !mongoose.Types.ObjectId.isValid(employeeId)) return err(res, 400, '月份或员工编号无效');
+    if (!['mine', 'team', 'company'].includes(scope)) return err(res, 400, 'scope 仅支持 mine、team 或 company');
+    const users = await getScopedUsers(req, scope);
+    const employee = users.find(item => String(item._id) === String(employeeId));
+    if (!employee) return err(res, 403, '无权查看该员工的考勤明细');
+    if (monthValue < attendanceStartMonth(req.tenant)) return err(res, 404, '该月份在考勤启用之前，没有明细');
+
+    const month = parseMonth(monthValue);
+    const savedLedger = await AttendanceMonthLedger.findOne({ tenantId: req.tenantId, month: monthValue });
+    const ledger = savedLedger || { status: 'open', version: 0, rows: [], closedSnapshot: null };
+    const rows = ledger.status === 'closed' && ledger.closedSnapshot?.rows
+      ? ledger.closedSnapshot.rows.filter(row => String(row.employeeId) === String(employeeId))
+      : await buildRows(req, month, scope, ledger);
+    const row = rows.find(item => String(item.employeeId) === String(employeeId));
+    if (!row) return err(res, 404, '该员工本月没有考勤台账');
+
+    // 当月发生的申请：时段与本月相交，或申述的发生日期落在本月
+    const range = appealMonthRange(month);
+    const requests = await AttendanceRequest.find({
+      tenantId: req.tenantId,
+      applicantId: employee._id,
+      $or: [
+        { startAt: { $lt: new Date(month.end) }, endAt: { $gt: new Date(month.start) } },
+        { occurredOn: { $gte: range.from, $lt: range.to } }
+      ]
+    }).lean();
+    const timeOf = item => {
+      if (item.startAt) return new Date(item.startAt).getTime();
+      if (item.occurredOn) return new Date(`${item.occurredOn}T00:00:00+08:00`).getTime();
+      return 0;
+    };
+    requests.sort((a, b) => timeOf(a) - timeOf(b));
+
+    let fieldworkDays = 0;
+    let outingMinutes = 0;
+    for (const item of requests) {
+      if (item.status !== 'approved') continue;
+      if (item.type === 'fieldwork') fieldworkDays += fieldworkDaysInMonth(item, month);
+      if (item.type === 'outing') {
+        outingMinutes += Math.max(0, Math.round((Math.min(new Date(item.endAt).getTime(), month.end) - Math.max(new Date(item.startAt).getTime(), month.start)) / 60000));
+      }
+    }
+
+    let dayMinutes = DEFAULT_DAY_MINUTES;
+    try { dayMinutes = dailyWorkMinutes(getAttendancePolicy(req.tenant)); } catch { /* 配置异常时退回默认 */ }
+
+    return res.json({ ok: true, data: {
+      month: monthValue,
+      dayMinutes,
+      employee: {
+        employeeId: employee._id,
+        name: employee.profile?.name || employee.userid || '',
+        department: employee.department || ''
+      },
+      stats: buildPersonMonthStats({ row, fieldworkDays, outingMinutes }),
+      note: row.note || '',
+      suggestedActualNote: row.suggestedActualNote || '',
+      // 导入的记录本身是「当月次数」，没有具体日期，这里原样返回导入值
+      counts: {
+        lateWithin10: Number.isInteger(row.lateWithin10) ? row.lateWithin10 : null,
+        lateOver10: Number.isInteger(row.lateOver10) ? row.lateOver10 : null,
+        lateTotal: Number.isInteger(row.lateTotal) ? row.lateTotal : null,
+        earlyLeave: Number.isInteger(row.earlyLeave) ? row.earlyLeave : null,
+        noClockRecord: Number.isInteger(row.noClockRecord) ? row.noClockRecord : null,
+        importNote: row.importNote || '',
+        importedAt: row.importedAt || null
+      },
+      requests: requests.map(item => ({
+        id: item._id,
+        type: item.type,
+        status: item.status,
+        leaveType: item.leaveType || '',
+        compensation: item.compensation || '',
+        occurredOn: item.occurredOn || '',
+        appealType: item.appealType || '',
+        startAt: item.startAt || null,
+        endAt: item.endAt || null,
+        durationMinutes: Number.isInteger(item.durationMinutes) ? item.durationMinutes : null,
+        reason: item.reason || '',
+        location: item.location || '',
+        contact: item.contact || ''
+      }))
+    } });
+  } catch (error) {
+    if (error.status) return err(res, error.status, error.message, error.code);
+    if (/工作日历|工作时段配置/.test(error.message || '')) return err(res, 400, error.message);
+    console.error('attendance person detail read failed:', error);
+    return err(res, 500, '读取考勤明细失败');
+  }
+};
+
+/**
+ * 考勤日志：本月所有人的申请明细 + 导入的迟到/早退/无打卡记录，按时间倒序。
+ * 申请按业务日期（起止/发生日期）排，导入按导入时间排；导入本身只有「当月次数」，没有具体日期。
+ */
+exports.getAttendanceLog = async (req, res) => {
+  try {
+    if (!requireLedgerIdentity(req, res)) return;
+    const monthValue = req.query.month;
+    const scope = req.query.scope || 'mine';
+    if (!parseMonth(monthValue)) return err(res, 400, '月份格式应为 YYYY-MM');
+    if (!['mine', 'team', 'company'].includes(scope)) return err(res, 400, 'scope 仅支持 mine、team 或 company');
+    const month = parseMonth(monthValue);
+    if (monthValue < attendanceStartMonth(req.tenant)) return res.json({ ok: true, data: { month: monthValue, scope, entries: [] } });
+
+    const users = await getScopedUsers(req, scope);
+    const ids = users.map(item => item._id);
+    const people = new Map(users.map(item => [String(item._id), {
+      name: item.profile?.name || item.userid || '',
+      department: item.department || ''
+    }]));
+    const range = appealMonthRange(month);
+    const requests = ids.length
+      ? await AttendanceRequest.find({
+        tenantId: req.tenantId,
+        applicantId: { $in: ids },
+        $or: [
+          { startAt: { $lt: new Date(month.end) }, endAt: { $gt: new Date(month.start) } },
+          { occurredOn: { $gte: range.from, $lt: range.to } }
+        ]
+      }).lean()
+      : [];
+    const savedLedger = await AttendanceMonthLedger.findOne({ tenantId: req.tenantId, month: monthValue });
+    const ledgerRows = savedLedger?.status === 'closed' && savedLedger.closedSnapshot?.rows
+      ? savedLedger.closedSnapshot.rows
+      : (savedLedger?.rows || []);
+
+    const entries = [];
+    for (const request of requests) {
+      const person = people.get(String(request.applicantId));
+      if (!person) continue;
+      const at = request.startAt
+        ? new Date(request.startAt).toISOString()
+        : (request.occurredOn ? new Date(`${request.occurredOn}T00:00:00+08:00`).toISOString() : null);
+      entries.push({
+        kind: 'request',
+        id: String(request._id),
+        at,
+        employeeId: String(request.applicantId),
+        name: person.name,
+        department: person.department,
+        type: request.type,
+        status: request.status,
+        leaveType: request.leaveType || '',
+        compensation: request.compensation || '',
+        appealType: request.appealType || '',
+        occurredOn: request.occurredOn || '',
+        startAt: request.startAt || null,
+        endAt: request.endAt || null,
+        durationMinutes: Number.isInteger(request.durationMinutes) ? request.durationMinutes : null,
+        reason: request.reason || '',
+        location: request.location || '',
+        contact: request.contact || ''
+      });
+    }
+    for (const row of ledgerRows) {
+      const person = people.get(String(row.employeeId));
+      if (!person || !row.importedAt) continue;
+      entries.push({
+        kind: 'import',
+        id: `${row.employeeId}-import`,
+        at: new Date(row.importedAt).toISOString(),
+        employeeId: String(row.employeeId),
+        name: person.name,
+        department: person.department,
+        counts: {
+          lateWithin10: Number.isInteger(row.lateWithin10) ? row.lateWithin10 : null,
+          lateOver10: Number.isInteger(row.lateOver10) ? row.lateOver10 : null,
+          lateTotal: Number.isInteger(row.lateTotal) ? row.lateTotal : null,
+          earlyLeave: Number.isInteger(row.earlyLeave) ? row.earlyLeave : null,
+          noClockRecord: Number.isInteger(row.noClockRecord) ? row.noClockRecord : null
+        },
+        importNote: row.importNote || ''
+      });
+    }
+    entries.sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')));
+    return res.json({ ok: true, data: { month: monthValue, scope, entries } });
+  } catch (error) {
+    if (error.status) return err(res, error.status, error.message, error.code);
+    if (/工作日历|工作时段配置/.test(error.message || '')) return err(res, 400, error.message);
+    console.error('attendance log read failed:', error);
+    return err(res, 500, '读取考勤日志失败');
+  }
+};
+
 exports.listMonthLocks = async (req, res) => {
   try {
     if (!requireOwner(req, res)) return;
@@ -1017,7 +1429,7 @@ exports.releaseStaleMonthLock = async (req, res) => {
   }
 };
 
-exports._test = { parseMonth, sumRows, sumMonthlyStatistics, getScopedUsers, expectedMinutesFor, buildRows, monthLockRecoveryState, aggregateApprovedRequests, attachActualSuggestions, normalizeImportEntry };
+exports._test = { parseMonth, sumRows, sumMonthlyStatistics, getScopedUsers, expectedMinutesFor, buildRows, monthLockRecoveryState, aggregateApprovedRequests, attachActualSuggestions, normalizeImportEntry, buildPersonMonthStats, summarizePersonMonths, fieldworkDaysInMonth };
 exports._coordination = { acquireMonthMutationLock, releaseMonthMutationLock, activeMutationTokens };
 exports.getMonthlyAttendanceSummary = getMonthlyAttendanceSummary;
 exports.getPayrollAttendanceSummary = getPayrollAttendanceSummary;

@@ -132,6 +132,31 @@ export async function updateInvoiceReportTitle(waybillNo: string, reportTitle: s
   return response.data
 }
 
+// 修改运单发货信息（仅本运单，不改数据字典）
+export async function updateInvoiceShipmentInfo(waybillNo: string, data: {
+  report_title?: string
+  ship_from?: string
+  ship_to?: string
+  ship_to_phone?: string
+  ship_to_contact?: string
+  ship_phone?: string
+}) {
+  const response = await axiosInstance.post<{
+    ok: boolean
+    data?: {
+      waybill_no: string
+      report_title: string
+      ship_from: string
+      ship_to: string
+      ship_to_phone: string
+      ship_to_contact: string
+      ship_phone: string
+    }
+    message?: string
+  }>(`/invoices/${waybillNo}/shipment-info`, data)
+  return response.data
+}
+
 // 根据条件查询运单
 export async function getInvoicesByCondition(params: {
   q: string

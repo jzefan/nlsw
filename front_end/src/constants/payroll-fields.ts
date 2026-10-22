@@ -39,6 +39,7 @@ export const payslipColumns: PayrollColumn[] = [
   { kind: 'component', key: 'personalLeaveDeductionCents', label: '事假', group: '请假' },
   { kind: 'component', key: 'absenceDeductionCents', label: '旷工' },
   { kind: 'totals', key: 'payableBeforePersonalDeductionsCents', label: '合计应发（不含社保公积金）' },
+  { kind: 'component', key: 'specialAdditionalDeductionCents', label: '专项附加扣除' },
   { kind: 'component', key: 'incomeTaxCents', label: '个人所得税扣款' },
   { kind: 'totals', key: 'netPayCents', label: '实发金额' },
 ]
@@ -77,6 +78,44 @@ export const payrollEmployeeDeductionKeys: readonly (keyof PayrollComponents)[] 
   'employeeHousingFundCents',
   'incomeTaxCents',
 ]
+
+/**
+ * 只参与个税计算、**不进任何合计**的录入项：专项附加扣除。
+ * 它减的是应纳税所得额，不是实发工资，所以既不进「个人扣款」也不进任何合计分组；
+ * 单独成组是为了让录入弹窗把它和真正的扣款项分开。
+ * **这一项允许负数**（当期冲回），前端解析要走 parseSignedYuanToCents。
+ * 金额是 6 个法定项目的合计，分项见 payrollAdditionalDeductionOptions。
+ */
+export const payrollTaxOnlyKeys: readonly (keyof PayrollComponents)[] = [
+  'specialAdditionalDeductionCents',
+]
+
+/**
+ * 专项附加扣除的 6 个法定项目：**顺序与后端 `utils/payroll-additional-deduction.js` 一致**
+ * （后端按这份顺序存库、下发，前端也按这个顺序展示）。改这里必须同步后端清单，
+ * 否则保存会因「项目无效」被拒绝。
+ */
+export const payrollAdditionalDeductionOptions = [
+  { key: 'child_education', label: '子女教育' },
+  { key: 'continuing_education', label: '继续教育' },
+  { key: 'housing_loan_interest', label: '住房贷款利息' },
+  { key: 'housing_rent', label: '住房租金' },
+  { key: 'elderly_support', label: '赡养老人' },
+  { key: 'infant_care', label: '3岁以下婴幼儿照护' },
+] as const
+
+export type PayrollAdditionalDeductionKey = typeof payrollAdditionalDeductionOptions[number]['key']
+
+/** 项目 key → 中文名；遇到未知 key 原样返回，避免界面出现空白。 */
+export function additionalDeductionLabel(key: string) {
+  return payrollAdditionalDeductionOptions.find(option => option.key === key)?.label ?? key
+}
+
+/** 按法定清单顺序排列分项（库里/接口里万一乱序，展示仍按固定顺序）。 */
+export function sortAdditionalDeductions<T extends { key: string }>(items: readonly T[]) {
+  const order = payrollAdditionalDeductionOptions.map(option => option.key as string)
+  return [...items].sort((first, second) => order.indexOf(first.key) - order.indexOf(second.key))
+}
 
 /**
  * 由录入项算出 6 个合计数，口径与后端 validatePayrollComponents 完全一致。

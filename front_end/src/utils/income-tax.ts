@@ -43,6 +43,14 @@ function nonNegativeInteger(value: unknown) {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.trunc(value) : 0
 }
 
+/**
+ * 允许负数的整数（只给累计专项附加扣除用）：它可以是负数表示当期冲回多计的扣除，
+ * 用 nonNegativeInteger 会把负数悄悄抹成 0，等于冲回失效。
+ */
+function signedInteger(value: unknown) {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.trunc(value) : 0
+}
+
 /** 命中的预扣率级次；应纳税所得额按 0 起算，所以不会是「无级次」。 */
 export function withholdingBracketFor(taxableIncomeCents: number): WithholdingBracket {
   const income = nonNegativeInteger(taxableIncomeCents)
@@ -58,7 +66,7 @@ export interface CumulativeTaxInput {
   cumulativeIncomeCents: number
   /** 累计专项扣除（含本月，分）：个人社保 + 个人公积金。 */
   cumulativeSpecialDeductionCents: number
-  /** 累计专项附加扣除（含本月，分）；本系统暂未采集该项，缺省 0。 */
+  /** 累计专项附加扣除（含本月，分）：各月录入的专项附加扣除之和，**可以为负**（当期冲回多计的扣除）。 */
   cumulativeAdditionalDeductionCents?: number
   /** 累计已预扣预缴税额（**不含**本月，分）。 */
   cumulativeWithheldTaxCents: number
@@ -89,7 +97,7 @@ export function computeCumulativeIncomeTax(input: CumulativeTaxInput): Cumulativ
   const serviceMonths = Math.max(1, nonNegativeInteger(input.serviceMonths))
   const cumulativeIncomeCents = nonNegativeInteger(input.cumulativeIncomeCents)
   const cumulativeSpecialDeductionCents = nonNegativeInteger(input.cumulativeSpecialDeductionCents)
-  const cumulativeAdditionalDeductionCents = nonNegativeInteger(input.cumulativeAdditionalDeductionCents)
+  const cumulativeAdditionalDeductionCents = signedInteger(input.cumulativeAdditionalDeductionCents)
   const cumulativeWithheldTaxCents = nonNegativeInteger(input.cumulativeWithheldTaxCents)
   const cumulativeBasicDeductionCents = serviceMonths * MONTHLY_BASIC_DEDUCTION_CENTS
   const taxableIncomeCents = Math.max(

@@ -10,14 +10,16 @@ import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '
 import { Input } from '@/components/ui/input'
 import { Drawer, DrawerClose, DrawerContent, DrawerDescription, DrawerFooter, DrawerHeader, DrawerTitle, DrawerTrigger } from '@/components/ui/drawer'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
-import { getPayrollContributionScheme, getPayrollStandards, savePayrollContributionScheme, savePayrollStandard, type PayrollContributionScheme, type PayrollStandard, type PayrollStandardInput, type PayrollStandardRow } from '@/services/api/payroll.api'
+import { getPayrollContributionScheme, getPayrollStandards, savePayrollContributionScheme, savePayrollStandard, type PayrollAdditionalDeductionItem, type PayrollContributionScheme, type PayrollStandard, type PayrollStandardInput, type PayrollStandardRow } from '@/services/api/payroll.api'
 import { useDevice } from '@/composables/use-device'
-import { DEFAULT_CONTRIBUTION_SCHEME, centsToYuanInput, computeStandardContributions, contributionSchemeTotals, formatCents, parsePercentInput, parseYuanToCents, rateToPercentInput } from '@/utils/payroll'
+import { additionalDeductionLabel, payrollAdditionalDeductionOptions, sortAdditionalDeductions } from '@/constants/payroll-fields'
+import { DEFAULT_CONTRIBUTION_SCHEME, centsToYuanInput, computeStandardContributions, contributionSchemeTotals, formatCents, parsePercentInput, parseSignedYuanToCents, parseYuanToCents, rateToPercentInput } from '@/utils/payroll'
 
 const props = defineProps<{ canEdit: boolean }>()
 const { isMobile } = useDevice()
 
-type StandardKey = keyof PayrollStandardInput
+/** 逐项编辑的标量字段；专项附加扣除是一组项目，单独用 deductionDrafts 维护。 */
+type StandardKey = Exclude<keyof PayrollStandardInput, 'additionalDeductions'>
 /** 输入框可能被 <input type="number"> 转成数字，所以草稿允许 string | number。 */
 type Draft = Record<StandardKey, string | number>
 
@@ -59,6 +61,78 @@ const editingId = ref('')
 const savingId = ref('')
 const drafts = ref<Record<string, Draft>>({})
 
+/**
+ * 专项附加扣除的草稿：勾选哪些法定项目 + 每项常用金额（元文本）。
+ * 与固定工资项分开存，因为它是一组项目而不是一串标量字段；保存时并进同一个 standard 载荷。
+ */
+type DeductionDraft = { checked: Record<string, boolean>, amount: Record<string, string> }
+const deductionDrafts = ref<Record<string, DeductionDraft>>({})
+const deductionDialogOpen = ref(false)
+const deductionDialogEmployeeId = ref('')
+
+function blankDeductionDraft(): DeductionDraft {
+  return { checked: {}, amount: Object.fromEntries(payrollAdditionalDeductionOptions.map(option => [option.key, centsToYuanInput(0)])) }
+}
+
+function makeDeductionDraft(standard: PayrollStandard | null): DeductionDraft {
+  const draft = blankDeductionDraft()
+  for (const item of standard?.additionalDeductions ?? []) {
+    draft.checked[item.key] = true
+    draft.amount[item.key] = centsToYuanInput(item.amountCents)
+  }
+  return draft
+}
+
+/** 草稿 → 待保存的分项（只取勾选的项目，按法定顺序）。 */
+function itemsFromDeductionDraft(draft: DeductionDraft): PayrollAdditionalDeductionItem[] {
+  return sortAdditionalDeductions(payrollAdditionalDeductionOptions
+    .filter(option => draft.checked[option.key])
+    .map(option => ({ key: option.key as string, amountCents: parseSignedYuanToCents(draft.amount[option.key]) ?? 0 })))
+}
+
+/**
+ * 表格里展示的分项：编辑态看草稿，只读态看已保存的标准。
+ * **金额还是 0 的项目不展示**（勾了但没填钱等于没设置，列表里显示一整排 ¥0.00 只是噪音，2026-10-18 反馈）；
+ * 勾选状态本身仍留在数据里，弹窗打开时依然勾着，方便随时补金额。
+ */
+function deductionItemsFor(row: PayrollStandardRow) {
+  const draft = deductionDrafts.value[row.employeeId]
+  const items = draft && editingId.value === row.employeeId
+    ? itemsFromDeductionDraft(draft)
+    : sortAdditionalDeductions(row.standard?.additionalDeductions ?? [])
+  return items.filter(item => item.amountCents !== 0)
+}
+
+const deductionDialogDraft = computed(() => deductionDrafts.value[deductionDialogEmployeeId.value] ?? blankDeductionDraft())
+const deductionDialogName = computed(() => rows.value.find(row => row.employeeId === deductionDialogEmployeeId.value)?.displayName
+  || rows.value.find(row => row.employeeId === deductionDialogEmployeeId.value)?.name
+  || '')
+
+function openDeductionDialog(row: PayrollStandardRow) {
+  if (!deductionDrafts.value[row.employeeId]) {
+    deductionDrafts.value = { ...deductionDrafts.value, [row.employeeId]: makeDeductionDraft(row.standard) }
+  }
+  deductionDialogEmployeeId.value = row.employeeId
+  deductionDialogOpen.value = true
+}
+
+/**
+ * 只读态点「设置」：**先把该行切到编辑态再开弹窗**。
+ * 否则改完只有草稿、没有保存按钮，改动会静悄悄丢掉（`isDirty` 认的是编辑态里的 drafts）。
+ */
+function openDeductionForRow(row: PayrollStandardRow) {
+  if (!props.canEdit) return
+  if (editingId.value !== row.employeeId) startEdit(row)
+  if (editingId.value !== row.employeeId) return
+  openDeductionDialog(row)
+}
+
+function toggleDeductionOption(key: string, checked: boolean) {
+  const draft = deductionDrafts.value[deductionDialogEmployeeId.value]
+  if (!draft) return
+  draft.checked[key] = checked
+}
+
 /** 五险一金方案：全公司统一，改动会影响所有未录入月份的社保与公积金金额。 */
 const schemeOpen = ref(false)
 const scheme = ref<PayrollContributionScheme>({ ...DEFAULT_CONTRIBUTION_SCHEME })
@@ -95,7 +169,9 @@ const allSelected = computed(() => rows.value.length > 0 && selected.value.size 
 const unsetCount = computed(() => rows.value.filter(row => !row.standard).length)
 
 function zeroStandard(): PayrollStandardInput {
-  return Object.fromEntries(allFields.map(([key]) => [key, 0])) as PayrollStandardInput
+  const standard = { additionalDeductions: [] as PayrollAdditionalDeductionItem[] } as PayrollStandardInput
+  for (const [key] of allFields) standard[key] = 0
+  return standard
 }
 
 /** 五险一金方案的可编辑草稿：比例按百分比文本、固定额按元文本。 */
@@ -122,10 +198,8 @@ function makeDraft(standard: PayrollStandard | null): Draft {
 
 /** 编辑态里实时预览社保与公积金金额，用的就是保存时的同一套口径（都按当前方案）。 */
 function draftContributions(draft: Draft): PayrollStandard['contributions'] {
-  const numbers = Object.fromEntries(allFields.map(([key]) => {
-    const raw = draft[key] ?? ''
-    return [key, parseYuanToCents(raw) ?? 0]
-  })) as PayrollStandardInput
+  const numbers = zeroStandard()
+  for (const [key] of allFields) numbers[key] = parseYuanToCents(draft[key] ?? '') ?? 0
   return computeStandardContributions(numbers, scheme.value)
 }
 
@@ -140,7 +214,12 @@ function isDirty(row: PayrollStandardRow) {
   const draft = drafts.value[row.employeeId]
   if (!draft) return false
   const current = makeDraft(row.standard)
-  return allFields.some(([key]) => String(draft[key] ?? '') !== String(current[key] ?? ''))
+  const amountsDirty = allFields.some(([key]) => String(draft[key] ?? '') !== String(current[key] ?? ''))
+  if (amountsDirty) return true
+  // 专项附加扣除：勾选或金额变了也算未保存
+  const deductionDraft = deductionDrafts.value[row.employeeId]
+  if (!deductionDraft) return false
+  return JSON.stringify(itemsFromDeductionDraft(deductionDraft)) !== JSON.stringify(sortAdditionalDeductions(row.standard?.additionalDeductions ?? []))
 }
 
 function startSchemeEdit() {
@@ -199,6 +278,8 @@ async function load() {
     rows.value = standardsResponse.data?.rows ?? []
     editingId.value = ''
     drafts.value = {}
+    deductionDrafts.value = {}
+    deductionDialogOpen.value = false
     // 方案读不到不影响员工标准的展示（只读金额由服务端按真实方案算好），只在方案抽屉里给重试
     if (schemeResponse.ok === false) schemeLoadError.value = true
     else if (schemeResponse.data?.scheme) {
@@ -223,12 +304,17 @@ function startEdit(row: PayrollStandardRow) {
   }
   editingId.value = row.employeeId
   drafts.value = { ...drafts.value, [row.employeeId]: makeDraft(row.standard) }
+  deductionDrafts.value = { ...deductionDrafts.value, [row.employeeId]: makeDeductionDraft(row.standard) }
 }
 
 function cancelEdit(row: PayrollStandardRow) {
   const next = { ...drafts.value }
   delete next[row.employeeId]
   drafts.value = next
+  const nextDeductions = { ...deductionDrafts.value }
+  delete nextDeductions[row.employeeId]
+  deductionDrafts.value = nextDeductions
+  if (deductionDialogEmployeeId.value === row.employeeId) deductionDialogOpen.value = false
   editingId.value = ''
 }
 
@@ -247,6 +333,16 @@ async function confirmEdit(row: PayrollStandardRow) {
     }
     standard[key] = value
   }
+  // 专项附加扣除：勾选的项目必须能解析出金额（允许负数＝当期冲回）
+  const deductionDraft = deductionDrafts.value[row.employeeId] ?? blankDeductionDraft()
+  for (const option of payrollAdditionalDeductionOptions) {
+    if (!deductionDraft.checked[option.key]) continue
+    if (parseSignedYuanToCents(deductionDraft.amount[option.key]) === null) {
+      toast.error(`专项附加扣除「${option.label}」请输入有效金额，最多两位小数`)
+      return
+    }
+  }
+  standard.additionalDeductions = itemsFromDeductionDraft(deductionDraft)
 
   savingId.value = row.employeeId
   try {
@@ -295,10 +391,13 @@ function openBatch() {
   batchOpen.value = true
 }
 
-/** 留空的项不改：用每位员工原有标准补齐，未设置的员工按 0 建立。 */
+/** 留空的项不改：用每位员工原有标准补齐，未设置的员工按 0 建立。专项附加扣除原样带过去。 */
 function mergedStandard(row: PayrollStandardRow, patch: Partial<Record<StandardKey, number>>) {
   const base = row.standard ?? zeroStandard()
-  return Object.fromEntries(allFields.map(([key]) => [key, patch[key] ?? base[key] ?? 0])) as PayrollStandardInput
+  const merged = zeroStandard()
+  for (const [key] of allFields) merged[key] = patch[key] ?? base[key] ?? 0
+  merged.additionalDeductions = row.standard?.additionalDeductions ?? []
+  return merged
 }
 
 async function applyBatch() {
@@ -576,6 +675,18 @@ defineExpose({ load })
                 <span class="shrink-0 tabular-nums">公司 {{ formatCents(draftContributions(drafts[row.employeeId]).employerHousingFundCents) }} / 个人 {{ formatCents(draftContributions(drafts[row.employeeId]).employeeHousingFundCents) }}</span>
               </div>
             </section>
+            <section class="space-y-2">
+              <h3 class="text-xs font-semibold">专项附加扣除</h3>
+              <div v-if="deductionItemsFor(row).length" class="space-y-0.5 text-xs text-muted-foreground">
+                <div v-for="item in deductionItemsFor(row)" :key="item.key" class="flex items-center justify-between gap-2">
+                  <span>{{ additionalDeductionLabel(item.key) }}</span><span class="tabular-nums">{{ formatCents(item.amountCents) }}</span>
+                </div>
+              </div>
+              <p v-else class="text-xs text-muted-foreground">未勾选</p>
+              <Button variant="outline" class="h-9 w-full" :aria-label="`勾选${row.name}的专项附加扣除项目`" @click="openDeductionDialog(row)">
+                <Settings2 class="size-4" />勾选项目与常用金额
+              </Button>
+            </section>
             <div class="flex items-center gap-2">
               <Button variant="outline" class="h-9 flex-1" :disabled="savingId === row.employeeId" @click="cancelEdit(row)">取消</Button>
               <Button class="h-9 flex-1" :disabled="savingId === row.employeeId" @click="confirmEdit(row)">{{ savingId === row.employeeId ? '保存中…' : '保存' }}</Button>
@@ -608,6 +719,18 @@ defineExpose({ load })
                 <div class="flex items-baseline justify-between gap-2"><span>公积金公司 × {{ schemeDisplayTotals.housingFundEmployerPercent }}%</span><span class="shrink-0 tabular-nums">{{ formatCents(contributionsOf(row).employerHousingFundCents) }}</span></div>
                 <div class="flex items-baseline justify-between gap-2"><span>公积金个人 × {{ schemeDisplayTotals.housingFundEmployeePercent }}%</span><span class="shrink-0 tabular-nums">{{ formatCents(contributionsOf(row).employeeHousingFundCents) }}</span></div>
               </div>
+              <div class="mt-1.5 space-y-1 border-t pt-1.5 text-xs">
+                <div class="text-muted-foreground">专项附加扣除</div>
+                <div v-if="deductionItemsFor(row).length" class="space-y-0.5">
+                  <div v-for="item in deductionItemsFor(row)" :key="item.key" class="flex items-baseline justify-between gap-2">
+                    <span class="text-muted-foreground">{{ additionalDeductionLabel(item.key) }}</span><span class="tabular-nums">{{ formatCents(item.amountCents) }}</span>
+                  </div>
+                </div>
+                <p v-else class="text-muted-foreground">未勾选</p>
+                <Button v-if="canEdit" variant="outline" class="mt-1 h-8 w-full" :aria-label="`设置${row.name}的专项附加扣除`" @click="openDeductionForRow(row)">
+                  <Settings2 class="size-3.5" />设置专项附加扣除
+                </Button>
+              </div>
             </template>
             <div v-else class="text-muted-foreground">—</div>
           </div>
@@ -615,25 +738,32 @@ defineExpose({ load })
       </template>
     </div>
 
+    <!--
+      **不加 min-w**：表格本身就是 w-full，一旦设了 min-w 就必然出现横向滚动条，最右边的「操作」列要滚才看得见
+      （2026-10-18 用户反馈）。列宽都写成较小的值当「比例」，剩下的空间由浏览器分摊；
+      再给所有单元格开 `whitespace-normal`（TableCell 默认 nowrap，文字放不下会反过来把表撑宽），
+      宁可整行变高也不让页面横向滚动。
+    -->
     <div v-else class="overflow-x-auto rounded-md border bg-background">
-      <Table class="min-w-[1100px]">
+      <Table class="[&_td]:whitespace-normal [&_th]:whitespace-normal">
         <TableHeader>
           <TableRow>
-            <TableHead class="sticky left-0 z-10 w-52 bg-muted">
+            <TableHead class="sticky left-0 z-10 w-40 bg-muted">
               <div class="flex items-center gap-2">
                 <Checkbox v-if="canEdit" :model-value="allSelected" :disabled="loading || !rows.length || batchSaving" :aria-label="allSelected ? '取消全选员工' : '全选员工'" @update:model-value="checked => toggleAll(checked === true)" />
                 <span>员工</span>
               </div>
             </TableHead>
-            <TableHead class="w-56">固定工资项</TableHead>
-            <TableHead class="w-64">社保（公司 / 个人）</TableHead>
-            <TableHead class="w-64">公积金（公司 / 个人）</TableHead>
-            <TableHead v-if="canEdit" class="w-24 text-right">操作</TableHead>
+            <TableHead class="w-40">固定工资项</TableHead>
+            <TableHead class="w-44">社保（公司 / 个人）</TableHead>
+            <TableHead class="w-44">公积金（公司 / 个人）</TableHead>
+            <TableHead class="w-40">专项附加扣除</TableHead>
+            <TableHead v-if="canEdit" class="w-14 text-right">操作</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
-          <TableRow v-if="loading"><TableCell :colspan="canEdit ? 5 : 4" class="h-20 text-center text-muted-foreground">加载中…</TableCell></TableRow>
-          <TableRow v-else-if="!rows.length"><TableCell :colspan="canEdit ? 5 : 4" class="h-20 text-center text-muted-foreground">暂无可设置薪资标准的员工</TableCell></TableRow>
+          <TableRow v-if="loading"><TableCell :colspan="canEdit ? 6 : 5" class="h-20 text-center text-muted-foreground">加载中…</TableCell></TableRow>
+          <TableRow v-else-if="!rows.length"><TableCell :colspan="canEdit ? 6 : 5" class="h-20 text-center text-muted-foreground">暂无可设置薪资标准的员工</TableCell></TableRow>
           <template v-else>
           <TableRow v-for="row in rows" :key="row.employeeId" :class="!row.standard && editingId !== row.employeeId ? 'text-muted-foreground' : ''">
             <TableCell class="sticky left-0 z-[1] bg-background align-top">
@@ -689,6 +819,20 @@ defineExpose({ load })
                   </div>
                 </div>
               </TableCell>
+              <TableCell class="align-top">
+                <div class="space-y-1.5">
+                  <div v-if="deductionItemsFor(row).length" class="space-y-0.5 text-xs">
+                    <div v-for="item in deductionItemsFor(row)" :key="item.key" class="flex items-center justify-between gap-2">
+                      <span class="text-muted-foreground">{{ additionalDeductionLabel(item.key) }}</span>
+                      <span class="tabular-nums">{{ formatCents(item.amountCents) }}</span>
+                    </div>
+                  </div>
+                  <p v-else class="text-xs text-muted-foreground">未勾选项目</p>
+                  <Button size="sm" variant="outline" class="h-7 px-2 text-xs" :aria-label="`设置${row.name}的专项附加扣除`" @click="openDeductionDialog(row)">
+                    <Settings2 class="size-3.5" />设置
+                  </Button>
+                </div>
+              </TableCell>
               <TableCell v-if="canEdit" class="align-top text-right">
                 <div class="flex justify-end gap-1">
                   <Button size="sm" variant="ghost" class="h-8 w-7 px-0" :disabled="savingId === row.employeeId" :aria-label="`取消编辑${row.name}的薪资标准`" @click="cancelEdit(row)"><X class="size-4" /></Button>
@@ -736,6 +880,22 @@ defineExpose({ load })
                 </div>
                 <div v-else class="text-xs text-muted-foreground">—</div>
               </TableCell>
+              <TableCell class="align-top">
+                <div v-if="!row.standard" class="text-xs text-muted-foreground">—</div>
+                <div v-else class="space-y-1 text-xs">
+                  <div v-if="deductionItemsFor(row).length" class="space-y-0.5">
+                    <div v-for="item in deductionItemsFor(row)" :key="item.key" class="flex items-center justify-between gap-3">
+                      <span class="text-muted-foreground">{{ additionalDeductionLabel(item.key) }}</span>
+                      <span class="tabular-nums">{{ formatCents(item.amountCents) }}</span>
+                    </div>
+                  </div>
+                  <p v-else class="text-muted-foreground">未勾选</p>
+                  <!-- 只读态也要有入口：之前只有编辑态才有「设置…」，用户根本找不到在哪勾选（2026-10-18 反馈） -->
+                  <Button v-if="canEdit" size="sm" variant="outline" class="h-7 px-2 text-xs" :aria-label="`设置${row.name}的专项附加扣除`" @click="openDeductionForRow(row)">
+                    <Settings2 class="size-3.5" />设置
+                  </Button>
+                </div>
+              </TableCell>
               <TableCell v-if="canEdit" class="align-top text-right">
                 <Button size="sm" variant="ghost" class="h-8 w-7 px-0" :aria-label="`编辑${row.name}的薪资标准`" @click="startEdit(row)"><Pencil class="size-4" /></Button>
               </TableCell>
@@ -746,6 +906,45 @@ defineExpose({ load })
       </Table>
     </div>
     <p v-if="!canEdit" class="text-xs text-muted-foreground">只有财务人员可以维护薪资标准。</p>
+
+    <!-- 专项附加扣除：勾选该员工适用的法定项目 + 每项常用金额，工资条录入时按这里带出 -->
+    <Dialog v-model:open="deductionDialogOpen">
+      <DialogContent class="sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>专项附加扣除 · {{ deductionDialogName }}</DialogTitle>
+          <p class="text-xs text-muted-foreground">
+            勾选适用项目并填常用金额，工资条录入时会按这里带出、每月可改。这一项只减个税应纳税所得额，<span class="font-medium text-foreground">不从实发工资里扣</span>。
+            关掉窗口后点本行右侧的 ✓ 保存生效。
+          </p>
+        </DialogHeader>
+        <div class="space-y-2">
+          <div v-for="option in payrollAdditionalDeductionOptions" :key="option.key" class="flex items-center gap-3 text-sm">
+            <Checkbox
+              :model-value="deductionDialogDraft.checked[option.key] === true"
+              :aria-label="`选择${option.label}`"
+              @update:model-value="checked => toggleDeductionOption(option.key, checked === true)"
+            />
+            <span
+              class="w-36 shrink-0 cursor-pointer select-none text-xs hover:text-foreground"
+              @click="toggleDeductionOption(option.key, !deductionDialogDraft.checked[option.key])"
+              >{{ option.label }}</span
+            >
+            <Input
+              v-model="deductionDialogDraft.amount[option.key]"
+              type="number"
+              step="0.01"
+              class="h-8 w-32 text-right tabular-nums"
+              :disabled="!deductionDialogDraft.checked[option.key]"
+              :aria-label="`${option.label}常用金额（元）`"
+            />
+            <span class="text-xs text-muted-foreground">元</span>
+          </div>
+        </div>
+        <DialogFooter>
+          <Button variant="outline" @click="deductionDialogOpen = false">关闭</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
 
     <Dialog :open="batchOpen" @update:open="value => { if (!value && batchSaving) return; batchOpen = value }">
       <DialogContent class="max-h-[90vh] overflow-y-auto sm:max-w-3xl">

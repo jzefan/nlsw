@@ -40,6 +40,8 @@ export interface Features {
   requireReceiptForSettle: boolean
   attendance?: boolean
   seal?: boolean
+  /** 台账「确认状态」是否启用：默认关闭（不展示确认状态、不能逐行确认实到），由后端 .env 控制 */
+  ledgerConfirmation?: boolean
 }
 
 export const useAuthStore = defineStore('user', () => {
@@ -48,7 +50,7 @@ export const useAuthStore = defineStore('user', () => {
   const tenant = ref<Tenant | null>(null)
   const deployMode = ref<DeployMode>('saas')
   const standaloneCompany = ref('')
-  const features = ref<Features>({ selfVehicle: false, publicBasket: false, requireReceiptForSettle: false, attendance: false })
+  const features = ref<Features>({ selfVehicle: false, publicBasket: false, requireReceiptForSettle: false, attendance: false, ledgerConfirmation: false })
 
   function setUser(userData: User | null, tenantData: Tenant | null = null) {
     user.value = userData
@@ -72,7 +74,7 @@ export const useAuthStore = defineStore('user', () => {
     user.value = null
     tenant.value = null
     isLogin.value = false
-    features.value = { selfVehicle: false, publicBasket: false, requireReceiptForSettle: false, attendance: false }
+    features.value = { selfVehicle: false, publicBasket: false, requireReceiptForSettle: false, attendance: false, ledgerConfirmation: false }
     // deployMode is not cleared — it persists across login/logout
   }
 

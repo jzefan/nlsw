@@ -267,6 +267,8 @@ exports.getMe = async (req, res) => {
           ? secrets.enableSeal
           : req.tenant?.settings?.sealEnabled === true,
         selfVehicle: secrets.enableSelfVehicle,
+        // 台账「确认状态」是否启用（默认关闭，由 .env 的 ENABLE_ATTENDANCE_LEDGER_CONFIRMATION 控制）
+        ledgerConfirmation: secrets.ledgerConfirmation === true,
         publicBasket: secrets.enablePublicBasket,
         requireReceiptForSettle: req.tenant?.settings?.requireReceiptForSettle || false,
         drayageRate: req.tenant?.settings?.drayageRate || 0,

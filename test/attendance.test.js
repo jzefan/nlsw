@@ -175,6 +175,48 @@ test('saturday morning option only adds the morning half day on ordinary saturda
   assert.equal(calculateLeaveMinutes(at('2026-09-19T08:00:00+08:00'), at('2026-09-19T18:00:00+08:00'), { settings: { attendanceCalendarYears: [2026] } }).minutes, 0);
 });
 
+test('周六时段可以单独设置：接口保存起止时间，请假按它折算', async t => {
+  const tenantId = id();
+  const user = employee({ tenantId, roles: ['attendance_admin'] });
+  const tenant = { settings: {}, markModified() {}, async save() {} };
+  const res = response();
+  await attendance.updateCalendarSaturdayMorning({ user, tenantId, tenant, body: { enabled: true, start: '9:00', end: '11:30' } }, res);
+  assert.equal(res.statusCode, 200);
+  assert.equal(tenant.settings.attendanceSaturdayMorningWorkday, true);
+  assert.deepEqual(tenant.settings.attendanceSaturdayMorningPeriods, [{ start: '09:00', end: '11:30' }], '统一存成 HH:MM');
+  assert.deepEqual(res.body.data.periods, [{ start: '09:00', end: '11:30' }]);
+  assert.equal(res.body.data.enabled, true);
+
+  // 结束不晚于开始 → 400，且不写库
+  const invalidTenant = { settings: {}, markModified() {}, async save() {} };
+  const invalid = response();
+  await attendance.updateCalendarSaturdayMorning({ user, tenantId, tenant: invalidTenant, body: { enabled: true, start: '12:00', end: '12:00' } }, invalid);
+  assert.equal(invalid.statusCode, 400);
+  assert.equal(invalidTenant.settings.attendanceSaturdayMorningPeriods, undefined);
+
+  // 格式不对 → 400
+  const badFormat = response();
+  await attendance.updateCalendarSaturdayMorning({ user, tenantId, tenant: { settings: {}, markModified() {}, async save() {} }, body: { enabled: true, start: 'abc', end: '12:00' } }, badFormat);
+  assert.equal(badFormat.statusCode, 400);
+
+  // 老调用只传 enabled：只改开关，时段仍从工作时段推导
+  const legacyTenant = {
+    settings: { attendanceWorkPeriods: [{ start: '08:00', end: '12:00' }, { start: '13:00', end: '18:00' }] },
+    markModified() {},
+    async save() {}
+  };
+  const legacy = response();
+  await attendance.updateCalendarSaturdayMorning({ user, tenantId, tenant: legacyTenant, body: { enabled: true } }, legacy);
+  assert.equal(legacy.statusCode, 200);
+  assert.deepEqual(legacy.body.data.periods, [{ start: '08:00', end: '12:00' }]);
+  assert.equal(legacyTenant.settings.attendanceSaturdayMorningPeriods, undefined);
+
+  // 请假折算走配置的周六时段（2026-09-19 是普通周六）
+  const configured = { settings: { attendanceCalendarYears: [2026], attendanceSaturdayMorningWorkday: true, attendanceSaturdayMorningPeriods: [{ start: '09:00', end: '11:30' }] } };
+  assert.equal(calculateLeaveMinutes(new Date('2026-09-19T08:00:00+08:00'), new Date('2026-09-19T18:00:00+08:00'), configured).minutes, 150);
+  assert.equal(calculateLeaveMinutes(new Date('2026-09-19T07:00:00+08:00'), new Date('2026-09-19T09:00:00+08:00'), configured).minutes, 0);
+});
+
 test('leave endpoints must be workdays but an interval may cross weekends', async t => {
   const tenantId = id(), applicantId = id(), managerId = id();
   const user = employee({ tenantId, userId: applicantId, managerId });
@@ -242,13 +284,19 @@ test('roleless delegate can approve assigned requests and view only their own re
     return record;
   });
   const filters = [];
-  const matches = filter => record.approvals.some(step => String(step.approverId) === String(filter.approvals?.$elemMatch?.approverId) && filter.approvals.$elemMatch.status.$in.includes(step.status));
+  // 审核记录既要能捞「我审过的原申请」，也要能捞「我审过的请假修改」：两条 $or 分支任一命中即算
+  const matches = filter => (filter.$or ?? [filter]).some(branch => {
+    const elem = branch.approvals?.$elemMatch;
+    return Boolean(elem) && record.approvals.some(step => String(step.approverId) === String(elem.approverId) && elem.status.$in.includes(step.status));
+  });
   t.mock.method(AttendanceRequest, 'find', filter => {
     filters.push(filter);
     return { sort() { return this }, skip() { return this }, limit: async () => matches(filter) ? [record] : [] };
   });
   t.mock.method(AttendanceRequest, 'countDocuments', async filter => matches(filter) ? 1 : 0);
-  t.mock.method(AttendanceRequest, 'exists', async filter => String(filter['approvals.approverId']) === String(delegate._id));
+  // 审批入口既认原申请审批链，也认请假修改的审批链
+  t.mock.method(AttendanceRequest, 'exists', async filter => (filter.$or ?? [filter])
+    .some(branch => String(branch['approvals.approverId'] ?? branch['edit.approvals.approverId']) === String(delegate._id)));
   t.mock.method(User, 'exists', async () => false);
   t.mock.method(AttendanceMonthLedger, 'findOneAndUpdate', async () => ({}));
   t.mock.method(AttendanceMonthLedger, 'updateOne', async () => ({ modifiedCount: 1 }));
@@ -262,7 +310,7 @@ test('roleless delegate can approve assigned requests and view only their own re
   assert.equal(history.statusCode, 200);
   assert.equal(history.body.data.length, 1);
   assert.equal(String(filters[0].tenantId), String(tenantId));
-  assert.equal(String(filters[0].approvals.$elemMatch.approverId), String(delegate._id));
+  assert.equal(String(filters[0].$or[0].approvals.$elemMatch.approverId), String(delegate._id));
   const otherHistory = response();
   await attendance.listRequests({ ...req, user: another, query: { view: 'history' } }, otherHistory);
   assert.equal(otherHistory.statusCode, 200);
@@ -1178,17 +1226,736 @@ test('approval counts group by type and only count steps waiting on me', async t
   const filters = [];
   t.mock.method(AttendanceRequest, 'countDocuments', async filter => {
     filters.push(filter);
-    return { leave: 1, overtime: 2, fieldwork: 3, appeal: 4 }[filter.type] ?? 0;
+    return { leave: 1, overtime: 2, fieldwork: 3, outing: 5, appeal: 4 }[filter.type] ?? 0;
   });
 
   const res = response();
   await attendance.getApprovalCounts({ tenantId, user }, res);
 
   assert.equal(res.statusCode, 200);
-  assert.deepEqual(res.body.data, { leave: 1, overtime: 2, fieldwork: 3, appeal: 4, total: 10 });
-  assert.equal(filters.length, 4, '四种类型各查一次');
-  assert.deepEqual(filters.map(filter => filter.type).sort(), ['appeal', 'fieldwork', 'leave', 'overtime']);
-  // 口径必须与列表收件箱一致，否则角标数字会和点进去看到的条数对不上
-  assert.ok(filters.every(filter => String(filter.currentApproverId) === String(user._id) && filter.status === 'pending' && String(filter.tenantId) === String(tenantId)));
+  assert.deepEqual(res.body.data, { leave: 1, overtime: 2, fieldwork: 3, outing: 5, appeal: 4, total: 15 });
+  assert.equal(filters.length, 5, '五种类型各查一次');
+  assert.deepEqual(filters.map(filter => filter.type).sort(), ['appeal', 'fieldwork', 'leave', 'outing', 'overtime']);
+  // 口径必须与列表收件箱一致，否则角标数字会和点进去看到的条数对不上：
+  // 原申请轮到我审 + 请假修改轮到我审，两条 $or 分支
+  assert.ok(filters.every(filter => String(filter.tenantId) === String(tenantId) && filter.$or.length === 3 && filter.$or.every(branch => {
+    if (branch.status === 'pending') return String(branch.currentApproverId) === String(user._id);
+    if (branch['edit.status'] === 'pending') return String(branch['edit.currentApproverId']) === String(user._id);
+    return branch['cancel.status'] === 'pending' && String(branch['cancel.currentApproverId']) === String(user._id);
+  })));
 });
 
+/**
+ * 已提交请假的「修改」：新值先存在 edit 里，审批通过才写回主文档。
+ * 这里造一个够用的申请单替身：只需要 save / markModified / toObject 三个方法。
+ */
+function editableLeave({ tenantId, applicantId, managerId, overrides = {} }) {
+  const record = {
+    _id: id(),
+    tenantId,
+    applicantId,
+    applicant: { name: '员工甲' },
+    type: 'leave',
+    leaveType: 'personal',
+    startAt: new Date('2026-11-06T08:00:00+08:00'),
+    endAt: new Date('2026-11-06T18:00:00+08:00'),
+    durationMinutes: 480,
+    leaveAllocations: [{ date: '2026-11-06', minutes: 480 }],
+    reason: '家中有事',
+    status: 'pending',
+    approvals: [{ approverId: managerId, role: 'manager', status: 'pending' }],
+    currentApproverId: managerId,
+    edit: null,
+    createdAt: new Date('2026-11-01T10:00:00+08:00'),
+    async save() { return record; },
+    markModified() {},
+    toObject() { const { save: _save, markModified: _mark, toObject: _to, ...data } = record; return data; },
+    ...overrides
+  };
+  return record;
+}
+
+test('submitting a leave edit stores it as pending and leaves the original untouched', async t => {
+  const tenantId = id(), applicantId = id(), managerId = id();
+  const tenant = { settings: { attendanceEnabled: true, attendanceCalendarYears: [2026] } };
+  const applicant = employee({ tenantId, userId: applicantId, managerId });
+  const record = editableLeave({ tenantId, applicantId, managerId });
+  const originalStart = record.startAt.getTime();
+  noticeWrites.length = 0;
+
+  t.mock.method(AttendanceRequest, 'findOne', async () => record);
+  const overlapFilters = [];
+  t.mock.method(AttendanceRequest, 'exists', async filter => { overlapFilters.push(filter); return false; });
+  t.mock.method(AttendanceMonthLedger, 'exists', async () => false);
+  t.mock.method(User, 'findOne', async () => ({ _id: managerId, employeeNo: 'M-1', profile: { name: '张经理' }, status: 'active' }));
+  mockSubmissionLock(t);
+
+  const res = response();
+  await attendance.updateRequest({
+    params: { id: String(record._id) }, tenantId, tenant, user: applicant,
+    body: { startAt: '2026-11-06T09:00:00+08:00', endAt: '2026-11-06T12:00:00+08:00', leaveType: 'sick', reason: '上午去医院' }
+  }, res);
+
+  assert.equal(res.statusCode, 200);
+  // 主文档（台账、工资、列表都读它）在批准前一个字段都没动
+  assert.equal(record.startAt.getTime(), originalStart);
+  assert.equal(record.endAt.getTime(), new Date('2026-11-06T18:00:00+08:00').getTime());
+  assert.equal(record.durationMinutes, 480);
+  assert.equal(record.reason, '家中有事');
+  assert.equal(record.status, 'pending');
+  // 新值只进 edit，并且带上原值快照与自己的审批链
+  assert.equal(record.edit.status, 'pending');
+  assert.equal(record.edit.leaveType, 'sick');
+  assert.equal(record.edit.reason, '上午去医院');
+  assert.equal(record.edit.durationMinutes, 180);
+  assert.deepEqual(record.edit.leaveAllocations, [{ date: '2026-11-06', minutes: 180 }]);
+  assert.equal(String(record.edit.approvals[0].approverId), String(managerId));
+  assert.equal(String(record.edit.currentApproverId), String(managerId));
+  assert.equal(record.edit.previous.reason, '家中有事');
+  assert.equal(record.edit.previous.startAt.getTime(), originalStart);
+  // 判重时必须排除自己，否则「把时段改到原时段之内」永远判成重叠
+  assert.equal(String(overlapFilters[0]._id.$ne), String(record._id));
+  // 通知第一审批人，正文要能看出改成几点了
+  assert.equal(noticeWrites.length, 1);
+  assert.equal(String(noticeWrites[0].userId), String(managerId));
+  assert.match(noticeWrites[0].title, /修改了请假申请/);
+  assert.match(noticeWrites[0].body, /2026-11-06 08:00 ~ 2026-11-06 18:00 → 2026-11-06 09:00 ~ 2026-11-06 12:00/);
+  assert.equal(res.body.data.edit.durationMinutes, 180);
+  assert.equal(res.body.data.startAt instanceof Date, true);
+});
+
+test('request edit rejects unchanged content, appeals, other people and closed months', async t => {
+  const tenantId = id(), applicantId = id(), managerId = id();
+  const tenant = { settings: { attendanceEnabled: true, attendanceCalendarYears: [2026] } };
+  const applicant = employee({ tenantId, userId: applicantId, managerId });
+  const body = { startAt: '2026-11-06T08:00:00+08:00', endAt: '2026-11-06T18:00:00+08:00', leaveType: 'personal', reason: '家中有事' };
+  mockSubmissionLock(t);
+  t.mock.method(User, 'findOne', async () => ({ _id: managerId, status: 'active' }));
+
+  // ① 和原值一模一样 → 400，不生成 edit
+  const same = editableLeave({ tenantId, applicantId, managerId });
+  t.mock.method(AttendanceRequest, 'findOne', async () => same);
+  const sameRes = response();
+  await attendance.updateRequest({ params: { id: String(same._id) }, tenantId, tenant, user: applicant, body }, sameRes);
+  assert.equal(sameRes.statusCode, 400);
+  assert.match(sameRes.body.error, /无需提交/);
+
+  // ② 考勤申述不能改：它是对既有一天的违纪次数核减，改了就不再是同一件事
+  const appeal = editableLeave({ tenantId, applicantId, managerId, overrides: { type: 'appeal', occurredOn: '2026-11-05', appealType: 'lateWithin10' } });
+  t.mock.method(AttendanceRequest, 'findOne', async () => appeal);
+  const appealRes = response();
+  await attendance.updateRequest({ params: { id: String(appeal._id) }, tenantId, tenant, user: applicant, body: { ...body, endAt: '2026-11-06T12:00:00+08:00' } }, appealRes);
+  assert.equal(appealRes.statusCode, 400);
+  assert.match(appealRes.body.error, /申述不支持修改/);
+
+  // ③ 已撤回 / 已驳回不能改
+  const withdrawn = editableLeave({ tenantId, applicantId, managerId, overrides: { status: 'withdrawn' } });
+  t.mock.method(AttendanceRequest, 'findOne', async () => withdrawn);
+  const withdrawnRes = response();
+  await attendance.updateRequest({ params: { id: String(withdrawn._id) }, tenantId, tenant, user: applicant, body: { ...body, endAt: '2026-11-06T12:00:00+08:00' } }, withdrawnRes);
+  assert.equal(withdrawnRes.statusCode, 409);
+
+  // ④ 已有一次修改待审批 → 先撤销或等结果，不能叠第二条审批链
+  const pendingEdit = editableLeave({ tenantId, applicantId, managerId, overrides: { edit: { status: 'pending', approvals: [], currentApproverId: managerId } } });
+  t.mock.method(AttendanceRequest, 'findOne', async () => pendingEdit);
+  const pendingRes = response();
+  await attendance.updateRequest({ params: { id: String(pendingEdit._id) }, tenantId, tenant, user: applicant, body: { ...body, endAt: '2026-11-06T12:00:00+08:00' } }, pendingRes);
+  assert.equal(pendingRes.statusCode, 409);
+  assert.match(pendingRes.body.error, /已有修改待审批/);
+
+  // ⑤ 找不到了 / 不是本人 → 404
+  t.mock.method(AttendanceRequest, 'findOne', async () => null);
+  const missingRes = response();
+  await attendance.updateRequest({ params: { id: String(id()) }, tenantId, tenant, user: applicant, body: { ...body, endAt: '2026-11-06T12:00:00+08:00' } }, missingRes);
+  assert.equal(missingRes.statusCode, 404);
+
+  // ⑥ 原时段或新时段落在已结账月份 → 409，并让人去找考勤管理员重开
+  const open = editableLeave({ tenantId, applicantId, managerId });
+  t.mock.method(AttendanceRequest, 'findOne', async () => open);
+  t.mock.method(AttendanceRequest, 'exists', async () => false);
+  const closedFilters = [];
+  t.mock.method(AttendanceMonthLedger, 'exists', async filter => { closedFilters.push(filter); return true; });
+  const closedRes = response();
+  await attendance.updateRequest({ params: { id: String(open._id) }, tenantId, tenant, user: applicant, body: { ...body, endAt: '2026-11-06T12:00:00+08:00' } }, closedRes);
+  assert.equal(closedRes.statusCode, 409);
+  assert.match(closedRes.body.error, /已结账月份/);
+  assert.deepEqual(closedFilters[0].month.$in, ['2026-11']);
+
+  // ⑦ 新时段和别人已批的请假重叠 → 409（排除自己之外还要判别人的）
+  t.mock.method(AttendanceMonthLedger, 'exists', async () => false);
+  t.mock.method(AttendanceRequest, 'exists', async () => true);
+  const overlapRes = response();
+  await attendance.updateRequest({ params: { id: String(open._id) }, tenantId, tenant, user: applicant, body: { ...body, endAt: '2026-11-06T12:00:00+08:00' } }, overlapRes);
+  assert.equal(overlapRes.statusCode, 409);
+  assert.match(overlapRes.body.error, /该时段已有/);
+  assert.equal(open.edit, null);
+});
+
+test('edit approval applies new values on the final step while a rejection keeps the original', async t => {
+  const tenantId = id(), applicantId = id(), managerId = id();
+  const tenant = { settings: { attendanceEnabled: true, attendanceCalendarYears: [2026] } };
+  const { _coordination: ledgerCoordination } = require('../controllers/api/attendance-ledger');
+  t.mock.method(ledgerCoordination, 'acquireMonthMutationLock', async (tenant, month) => ({ month, token: `t-${month}` }));
+  t.mock.method(ledgerCoordination, 'releaseMonthMutationLock', async () => {});
+  t.mock.method(AttendanceMonthLedger, 'exists', async () => false);
+  t.mock.method(AttendanceRequest, 'exists', async () => false);
+  t.mock.method(User, 'find', () => queryResult([]));
+  noticeWrites.length = 0;
+
+  const edit = {
+    status: 'pending',
+    leaveType: 'sick',
+    startAt: new Date('2026-11-06T09:00:00+08:00'),
+    endAt: new Date('2026-11-06T12:00:00+08:00'),
+    durationMinutes: 180,
+    leaveAllocations: [{ date: '2026-11-06', minutes: 180 }],
+    reason: '上午去医院',
+    previous: { leaveType: 'personal', startAt: new Date('2026-11-06T08:00:00+08:00'), endAt: new Date('2026-11-06T18:00:00+08:00'), durationMinutes: 480, reason: '家中有事' },
+    approvals: [
+      { approverId: managerId, role: 'manager', status: 'approved', comment: '第一次', reviewedAt: new Date('2026-11-02T09:00:00+08:00') },
+      { approverId: id(), role: 'general_manager', status: 'pending' }
+    ],
+    currentApproverId: managerId,
+    requestedAt: new Date('2026-11-02T08:00:00+08:00')
+  };
+  const gmId = edit.approvals[1].approverId;
+  edit.currentApproverId = gmId;
+  const record = editableLeave({ tenantId, applicantId, managerId, overrides: { status: 'pending', edit } });
+  t.mock.method(AttendanceRequest, 'findOne', async () => record);
+
+  // ① 驳回：只结束这次修改，主文档原样保留，并带意见告诉申请人
+  const rejectUpdate = {};
+  t.mock.method(AttendanceRequest, 'findOneAndUpdate', async (filter, update) => {
+    Object.assign(rejectUpdate, update.$set);
+    return { ...record, edit: { ...edit, status: 'rejected', currentApproverId: null, decisionComment: '时段不合适' } };
+  });
+  const rejectRes = response();
+  await attendance.reviewRequestEdit({
+    params: { id: String(record._id) }, tenantId, tenant, user: employee({ tenantId, userId: gmId }),
+    body: { decision: 'reject', comment: '时段不合适' }
+  }, rejectRes);
+  assert.equal(rejectRes.statusCode, 200);
+  assert.equal(rejectUpdate['edit.status'], 'rejected');
+  assert.equal(rejectUpdate['edit.currentApproverId'], null);
+  assert.equal(rejectUpdate.startAt, undefined, '驳回不能写回主文档');
+  assert.equal(rejectUpdate.status, undefined, '驳回不改原申请状态');
+  assert.equal(noticeWrites.length, 1);
+  assert.equal(String(noticeWrites[0].userId), String(applicantId));
+  assert.match(noticeWrites[0].title, /修改被驳回/);
+  assert.match(noticeWrites[0].body, /原申请保持不变/);
+
+  // ② 末级通过：新值写回主文档、审批链换成修改的审批链、原申请变成已通过
+  noticeWrites.length = 0;
+  t.mock.method(AttendanceRequest, 'findOne', async () => record);
+  const approveUpdate = {};
+  t.mock.method(AttendanceRequest, 'findOneAndUpdate', async (filter, update) => {
+    Object.assign(approveUpdate, update.$set);
+    return {
+      ...record,
+      ...update.$set,
+      edit: { ...edit, status: 'approved', currentApproverId: null, approvals: update.$set['edit.approvals'] }
+    };
+  });
+  const approveRes = response();
+  await attendance.reviewRequestEdit({
+    params: { id: String(record._id) }, tenantId, tenant, user: employee({ tenantId, userId: gmId }),
+    body: { decision: 'approve', comment: '同意' }
+  }, approveRes);
+  assert.equal(approveRes.statusCode, 200);
+  assert.equal(approveUpdate.startAt.getTime(), edit.startAt.getTime());
+  assert.equal(approveUpdate.endAt.getTime(), edit.endAt.getTime());
+  assert.equal(approveUpdate.durationMinutes, 180);
+  assert.equal(approveUpdate.leaveType, 'sick');
+  assert.equal(approveUpdate.reason, '上午去医院');
+  assert.deepEqual(approveUpdate.leaveAllocations, [{ date: '2026-11-06', minutes: 180 }]);
+  assert.equal(approveUpdate.status, 'approved');
+  assert.equal(approveUpdate.currentApproverId, null);
+  assert.equal(approveUpdate['edit.status'], 'approved');
+  assert.deepEqual(approveUpdate.approvals.map(step => step.status), ['approved', 'approved']);
+  assert.equal(approveUpdate.approvals[1].comment, '同意');
+  assert.equal(noticeWrites.length, 1);
+  assert.equal(String(noticeWrites[0].userId), String(applicantId));
+  assert.match(noticeWrites[0].title, /修改已通过/);
+});
+
+test('a pending edit freezes the original review and can be withdrawn', async t => {
+  const tenantId = id(), applicantId = id(), managerId = id();
+  const tenant = { settings: { attendanceEnabled: true, attendanceCalendarYears: [2026] } };
+  const record = editableLeave({ tenantId, applicantId, managerId, overrides: {
+    status: 'approved',
+    currentApproverId: null,
+    edit: { status: 'pending', currentApproverId: managerId, approvals: [{ approverId: managerId, role: 'manager', status: 'pending' }] }
+  } });
+  t.mock.method(AttendanceRequest, 'findOne', async () => ({ ...record, status: 'pending', currentApproverId: managerId }));
+  t.mock.method(AttendanceRequest, 'exists', async () => true);
+
+  // 原申请正轮到我审，但它有修改待审批 → 先处理修改，避免两条并行的审批链
+  const reviewRes = response();
+  await attendance.reviewRequest({
+    params: { id: String(record._id) }, tenantId, tenant, user: employee({ tenantId, userId: managerId }),
+    body: { decision: 'approve' }
+  }, reviewRes);
+  assert.equal(reviewRes.statusCode, 409);
+  assert.match(reviewRes.body.error, /修改待审批/);
+
+  // 撤销修改：只清 edit，原申请与原审批链不动
+  let withdrawFilter, withdrawUpdate;
+  t.mock.method(AttendanceRequest, 'findOneAndUpdate', async (filter, update) => {
+    withdrawFilter = filter; withdrawUpdate = update;
+    return { ...record, edit: null };
+  });
+  const withdrawRes = response();
+  await attendance.withdrawRequestEdit({ params: { id: String(record._id) }, tenantId, user: employee({ tenantId, userId: applicantId }) }, withdrawRes);
+  assert.equal(withdrawRes.statusCode, 200);
+  assert.equal(String(withdrawFilter.applicantId), String(applicantId));
+  assert.equal(withdrawFilter['edit.status'], 'pending');
+  assert.equal(withdrawUpdate.$set.edit, null);
+});
+
+test('inbox filters cover both pending requests and pending leave edits', async t => {
+  const tenantId = id();
+  const user = employee({ tenantId });
+  const filters = [];
+  t.mock.method(AttendanceRequest, 'find', filter => {
+    filters.push(filter);
+    return { sort() { return this }, skip() { return this }, limit: async () => [] };
+  });
+  t.mock.method(AttendanceRequest, 'countDocuments', async () => 0);
+  const res = response();
+  await attendance.listRequests({ tenantId, user, query: { view: 'inbox' } }, res);
+  assert.equal(res.statusCode, 200);
+  assert.equal(filters[0].$or.length, 3);
+  assert.equal(String(filters[0].$or[0].currentApproverId), String(user._id));
+  assert.equal(filters[0].$or[0].status, 'pending');
+  assert.equal(filters[0].$or[1]['edit.status'], 'pending');
+  assert.equal(String(filters[0].$or[1]['edit.currentApproverId']), String(user._id));
+  assert.equal(filters[0].$or[2]['cancel.status'], 'pending');
+  assert.equal(String(filters[0].$or[2]['cancel.currentApproverId']), String(user._id));
+});
+
+test('overtime and fieldwork edits carry their own fields, skip the leave overlap check, and apply on approval', async t => {
+  const tenantId = id(), applicantId = id(), managerId = id();
+  const tenant = { settings: { attendanceEnabled: true, attendanceCalendarYears: [2026] } };
+  const applicant = employee({ tenantId, userId: applicantId, managerId });
+  const { _coordination: ledgerCoordination } = require('../controllers/api/attendance-ledger');
+  t.mock.method(ledgerCoordination, 'acquireMonthMutationLock', async (tenant, month) => ({ month, token: `t-${month}` }));
+  t.mock.method(ledgerCoordination, 'releaseMonthMutationLock', async () => {});
+  t.mock.method(AttendanceMonthLedger, 'exists', async () => false);
+  mockSubmissionLock(t);
+  t.mock.method(User, 'findOne', async () => ({ _id: managerId, status: 'active' }));
+  let overlapChecks = 0;
+  t.mock.method(AttendanceRequest, 'exists', async () => { overlapChecks++; return false; });
+  noticeWrites.length = 0;
+
+  // ① 加班：改时段、地点、工作内容与补偿方式
+  const overtime = editableLeave({ tenantId, applicantId, managerId, overrides: {
+    type: 'overtime',
+    leaveType: undefined,
+    leaveAllocations: [],
+    location: '一号库',
+    workContent: '日常盘点',
+    compensation: 'none',
+    reason: '盘点'
+  } });
+  t.mock.method(AttendanceRequest, 'findOne', async () => overtime);
+  const overtimeRes = response();
+  await attendance.updateRequest({
+    params: { id: String(overtime._id) }, tenantId, tenant, user: applicant,
+    body: {
+      startAt: '2026-11-06T18:00:00+08:00', endAt: '2026-11-06T21:00:00+08:00',
+      compensation: 'comp_time', location: '二号库', workContent: '月末盘点', reason: '月末盘点'
+    }
+  }, overtimeRes);
+  assert.equal(overtimeRes.statusCode, 200);
+  assert.equal(overtime.edit.startAt.toISOString(), '2026-11-06T10:00:00.000Z');
+  assert.equal(overtime.edit.endAt.toISOString(), '2026-11-06T13:00:00.000Z');
+  assert.equal(overtime.edit.durationMinutes, 180);
+  assert.equal(overtime.edit.compensation, 'comp_time');
+  assert.equal(overtime.edit.location, '二号库');
+  assert.equal(overtime.edit.workContent, '月末盘点');
+  assert.equal(overtime.edit.reason, '月末盘点');
+  // 主文档仍是原值
+  assert.equal(overtime.location, '一号库');
+  assert.equal(overtime.compensation, 'none');
+  assert.equal(overlapChecks, 0, '加班不做请假时段重叠校验');
+  assert.match(noticeWrites[0].title, /修改了加班申请/);
+  assert.equal(noticeWrites[0].link, '/attendance/approvals?type=overtime');
+
+  // ② 加班缺补偿方式 / 出差缺对接对象 → 400，规则与新建一致
+  const missingCompensation = editableLeave({ tenantId, applicantId, managerId, overrides: { type: 'overtime', leaveAllocations: [], location: '一号库', workContent: '盘点' } });
+  t.mock.method(AttendanceRequest, 'findOne', async () => missingCompensation);
+  const missingCompensationRes = response();
+  await attendance.updateRequest({
+    params: { id: String(missingCompensation._id) }, tenantId, tenant, user: applicant,
+    body: { startAt: '2026-11-06T18:00:00+08:00', endAt: '2026-11-06T21:00:00+08:00', compensation: '', location: '二号库', workContent: '月末盘点', reason: '月末盘点' }
+  }, missingCompensationRes);
+  assert.equal(missingCompensationRes.statusCode, 400);
+  assert.match(missingCompensationRes.body.error, /补偿方式/);
+
+  const fieldwork = editableLeave({ tenantId, applicantId, managerId, overrides: {
+    type: 'fieldwork', leaveType: undefined, leaveAllocations: [], location: '宁波港', contact: '王工', workContent: '现场验收', reason: '现场验收'
+  } });
+  t.mock.method(AttendanceRequest, 'findOne', async () => fieldwork);
+  const missingContactRes = response();
+  await attendance.updateRequest({
+    params: { id: String(fieldwork._id) }, tenantId, tenant, user: applicant,
+    body: { startAt: '2026-11-06T08:00:00+08:00', endAt: '2026-11-06T18:00:00+08:00', location: '宁波港', contact: '', workContent: '现场验收', reason: '现场验收' }
+  }, missingContactRes);
+  assert.equal(missingContactRes.statusCode, 400);
+  assert.match(missingContactRes.body.error, /对接对象/);
+
+  // ③ 末级通过：只覆盖该类型自己的字段，不把请假字段写进加班单
+  fieldwork.edit = {
+    status: 'pending',
+    leaveType: undefined,
+    startAt: new Date('2026-11-07T09:00:00+08:00'),
+    endAt: new Date('2026-11-08T18:00:00+08:00'),
+    durationMinutes: 1980,
+    leaveAllocations: [],
+    location: '北仑港',
+    contact: '李工',
+    workContent: '复核',
+    reason: '改到北仑港',
+    previous: { location: '宁波港', contact: '王工', workContent: '现场验收', reason: '现场验收' },
+    approvals: [{ approverId: managerId, role: 'manager', status: 'pending' }],
+    currentApproverId: managerId,
+    requestedAt: new Date('2026-11-06T01:00:00Z')
+  };
+  t.mock.method(AttendanceRequest, 'findOne', async () => fieldwork);
+  const approveUpdate = {};
+  t.mock.method(AttendanceRequest, 'findOneAndUpdate', async (filter, update) => {
+    Object.assign(approveUpdate, update.$set);
+    return { ...fieldwork, ...update.$set, edit: { ...fieldwork.edit, status: 'approved' } };
+  });
+  noticeWrites.length = 0;
+  const approveRes = response();
+  await attendance.reviewRequestEdit({
+    params: { id: String(fieldwork._id) }, tenantId, tenant, user: employee({ tenantId, userId: managerId }),
+    body: { decision: 'approve', comment: '同意' }
+  }, approveRes);
+  assert.equal(approveRes.statusCode, 200);
+  assert.equal(approveUpdate.location, '北仑港');
+  assert.equal(approveUpdate.contact, '李工');
+  assert.equal(approveUpdate.workContent, '复核');
+  assert.equal(approveUpdate.reason, '改到北仑港');
+  assert.equal(approveUpdate.startAt.toISOString(), '2026-11-07T01:00:00.000Z');
+  assert.equal(approveUpdate.leaveType, undefined, '出差单不该被写入请假类型');
+  assert.equal(approveUpdate.leaveAllocations, undefined);
+  assert.equal(approveUpdate.status, 'approved');
+  assert.match(noticeWrites[0].title, /修改已通过/);
+});
+
+test('outing (外勤) is approved like fieldwork and does not require work content', async t => {
+  const tenantId = id(), applicantId = id(), managerId = id(), requestId = id();
+  const tenant = { settings: { attendanceEnabled: true, attendanceCalendarYears: [2026] } };
+  const applicant = employee({ tenantId, userId: applicantId, managerId });
+  t.mock.method(User, 'findOne', async () => ({ _id: managerId, employeeNo: 'M-1', profile: { name: '张经理' }, status: 'active' }));
+  mockSubmissionLock(t);
+  noticeWrites.length = 0;
+  let created = null;
+  t.mock.method(AttendanceRequest, 'create', async document => {
+    created = document;
+    return { _id: requestId, ...document, toObject() { return { _id: this._id, ...document }; } };
+  });
+  const baseBody = {
+    type: 'outing',
+    startAt: '2026-11-09T08:00:00+08:00',
+    endAt: '2026-11-09T12:00:00+08:00',
+    reason: '去海关送单',
+    location: '海关大楼',
+    contact: '王科长',
+  };
+  const submit = async body => {
+    const req = requestFor(applicant, tenantId, null, null, 'outing');
+    req.tenant = tenant;
+    req.body = body;
+    const res = response();
+    await attendance.createRequest(req, res);
+    return res;
+  };
+
+  // ① 不填工作内容也能提交，且不会被存下来
+  const okRes = await submit({ ...baseBody, workContent: '这段不该被保存' });
+  assert.equal(okRes.statusCode, 201);
+  assert.equal(created.location, '海关大楼');
+  assert.equal(created.contact, '王科长');
+  assert.equal(created.workContent, undefined, '外勤不需要工作内容');
+  assert.equal(created.type, 'outing');
+  assert.equal(created.durationMinutes, 240);
+  assert.equal(created.approvals.length, 1, '外勤与出差一样只走直属经理（不触发总经理阈值）');
+  assert.equal(String(created.approvals[0].approverId), String(managerId));
+  assert.match(noticeWrites[0].title, /外勤申请/);
+  assert.equal(noticeWrites[0].link, '/attendance/approvals?type=outing');
+
+  // ② 地点 / 对接对象仍然必填
+  const missingLocationRes = await submit({ ...baseBody, location: '' });
+  assert.equal(missingLocationRes.statusCode, 400);
+  assert.match(missingLocationRes.body.error, /外勤地点/);
+  const missingContactRes = await submit({ ...baseBody, contact: '' });
+  assert.equal(missingContactRes.statusCode, 400);
+  assert.match(missingContactRes.body.error, /对接对象/);
+});
+
+test('outing edits update location and contact without touching work content', async t => {
+  const tenantId = id(), applicantId = id(), managerId = id();
+  const tenant = { settings: { attendanceEnabled: true, attendanceCalendarYears: [2026] } };
+  const applicant = employee({ tenantId, userId: applicantId, managerId });
+  const { _coordination: ledgerCoordination } = require('../controllers/api/attendance-ledger');
+  t.mock.method(ledgerCoordination, 'acquireMonthMutationLock', async (tenant, month) => ({ month, token: `t-${month}` }));
+  t.mock.method(ledgerCoordination, 'releaseMonthMutationLock', async () => {});
+  t.mock.method(AttendanceMonthLedger, 'exists', async () => false);
+  t.mock.method(AttendanceRequest, 'exists', async () => false);
+  mockSubmissionLock(t);
+  t.mock.method(User, 'findOne', async () => ({ _id: managerId, status: 'active' }));
+  noticeWrites.length = 0;
+
+  const outing = editableLeave({ tenantId, applicantId, managerId, overrides: {
+    type: 'outing',
+    leaveType: undefined,
+    leaveAllocations: [],
+    location: '海关大楼',
+    contact: '王科长',
+    workContent: '',
+    reason: '去海关送单'
+  } });
+  t.mock.method(AttendanceRequest, 'findOne', async () => outing);
+  const submitRes = response();
+  await attendance.updateRequest({
+    params: { id: String(outing._id) }, tenantId, tenant, user: applicant,
+    body: { startAt: '2026-11-09T09:00:00+08:00', endAt: '2026-11-09T12:00:00+08:00', location: '市民中心', contact: '李主任', reason: '去市民中心送材料' }
+  }, submitRes);
+  assert.equal(submitRes.statusCode, 200);
+  assert.equal(outing.edit.location, '市民中心');
+  assert.equal(outing.edit.contact, '李主任');
+  assert.equal(outing.edit.workContent, undefined);
+  assert.equal(outing.edit.durationMinutes, 180);
+  assert.equal(outing.location, '海关大楼', '批准前主文档不动');
+
+  // 末级通过：写回地点与对接对象，工作内容保持为空
+  outing.edit.status = 'pending';
+  outing.edit.approvals = [{ approverId: managerId, role: 'manager', status: 'pending' }];
+  outing.edit.currentApproverId = managerId;
+  const approveUpdate = {};
+  t.mock.method(AttendanceRequest, 'findOne', async () => outing);
+  t.mock.method(AttendanceRequest, 'findOneAndUpdate', async (filter, update) => {
+    Object.assign(approveUpdate, update.$set);
+    return { ...outing, ...update.$set, edit: { ...outing.edit, status: 'approved' } };
+  });
+  const approveRes = response();
+  await attendance.reviewRequestEdit({
+    params: { id: String(outing._id) }, tenantId, tenant, user: employee({ tenantId, userId: managerId }),
+    body: { decision: 'approve', comment: '同意' }
+  }, approveRes);
+  assert.equal(approveRes.statusCode, 200);
+  assert.equal(approveUpdate.location, '市民中心');
+  assert.equal(approveUpdate.contact, '李主任');
+  assert.equal(approveUpdate.workContent, undefined);
+  assert.equal(approveUpdate.status, 'approved');
+});
+
+/** 已通过、带/不带取消记录的单据替身。 */
+function approvedLeave({ tenantId, applicantId, managerId, overrides = {} }) {
+  return editableLeave({
+    tenantId, applicantId, managerId,
+    overrides: { status: 'approved', currentApproverId: null, ...overrides }
+  });
+}
+
+test('only approved requests can be cancelled, and the cancel waits for approval', async t => {
+  const tenantId = id(), applicantId = id(), managerId = id();
+  const tenant = { settings: { attendanceEnabled: true, attendanceCalendarYears: [2026] } };
+  const applicant = employee({ tenantId, userId: applicantId, managerId });
+  t.mock.method(AttendanceMonthLedger, 'exists', async () => false);
+  t.mock.method(User, 'findOne', async () => ({ _id: managerId, employeeNo: 'M-1', profile: { name: '张经理' }, status: 'active' }));
+  noticeWrites.length = 0;
+
+  // ① 审批中的不能取消，提示用「撤回」
+  const pendingRow = editableLeave({ tenantId, applicantId, managerId });
+  t.mock.method(AttendanceRequest, 'findOne', async () => pendingRow);
+  const pendingRes = response();
+  await attendance.cancelRequest({ params: { id: String(pendingRow._id) }, tenantId, tenant, user: applicant, body: { reason: '不去了' } }, pendingRes);
+  assert.equal(pendingRes.statusCode, 409);
+  assert.match(pendingRes.body.error, /撤回/);
+
+  // ② 已撤回 / 已驳回 / 已取消的都不能再取消
+  for (const status of ['withdrawn', 'rejected', 'cancelled']) {
+    const row = approvedLeave({ tenantId, applicantId, managerId, overrides: { status } });
+    t.mock.method(AttendanceRequest, 'findOne', async () => row);
+    const res = response();
+    await attendance.cancelRequest({ params: { id: String(row._id) }, tenantId, tenant, user: applicant, body: { reason: '不去了' } }, res);
+    assert.equal(res.statusCode, 409, `${status} 不该能取消`);
+  }
+
+  // ③ 必须写取消原因
+  const approved = approvedLeave({ tenantId, applicantId, managerId });
+  t.mock.method(AttendanceRequest, 'findOne', async () => approved);
+  const noReasonRes = response();
+  await attendance.cancelRequest({ params: { id: String(approved._id) }, tenantId, tenant, user: applicant, body: { reason: '   ' } }, noReasonRes);
+  assert.equal(noReasonRes.statusCode, 400);
+  assert.match(noReasonRes.body.error, /取消原因/);
+
+  // ④ 有修改待审批时先处理修改
+  const withEdit = approvedLeave({ tenantId, applicantId, managerId, overrides: { edit: { status: 'pending', approvals: [] } } });
+  t.mock.method(AttendanceRequest, 'findOne', async () => withEdit);
+  const editRes = response();
+  await attendance.cancelRequest({ params: { id: String(withEdit._id) }, tenantId, tenant, user: applicant, body: { reason: '不去了' } }, editRes);
+  assert.equal(editRes.statusCode, 409);
+  assert.match(editRes.body.error, /撤销修改/);
+
+  // ⑤ 正常提交：申请仍然保持已通过，只挂一条取消审批，并通知上级
+  const row = approvedLeave({ tenantId, applicantId, managerId });
+  t.mock.method(AttendanceRequest, 'findOne', async () => row);
+  const res = response();
+  await attendance.cancelRequest({ params: { id: String(row._id) }, tenantId, tenant, user: applicant, body: { reason: '行程取消' } }, res);
+  assert.equal(res.statusCode, 200);
+  assert.equal(row.status, 'approved', '批准前申请仍有效');
+  assert.equal(row.cancel.status, 'pending');
+  assert.equal(row.cancel.reason, '行程取消');
+  assert.equal(row.cancel.approvals.length, 1);
+  assert.equal(String(row.cancel.approvals[0].approverId), String(managerId));
+  assert.equal(String(row.cancel.currentApproverId), String(managerId));
+  assert.equal(noticeWrites.length, 1);
+  assert.equal(String(noticeWrites[0].userId), String(managerId));
+  assert.match(noticeWrites[0].title, /申请取消已通过的请假/);
+  assert.match(noticeWrites[0].body, /取消原因：行程取消/);
+  assert.equal(noticeWrites[0].link, '/attendance/approvals?type=leave');
+
+  // ⑥ 已有取消待审批时不能再取消，也不能借「修改」绕过
+  const dupRes = response();
+  await attendance.cancelRequest({ params: { id: String(row._id) }, tenantId, tenant, user: applicant, body: { reason: '再取消一次' } }, dupRes);
+  assert.equal(dupRes.statusCode, 409);
+  const editAgainRes = response();
+  await attendance.updateRequest({
+    params: { id: String(row._id) }, tenantId, tenant, user: applicant,
+    body: { startAt: '2026-11-06T09:00:00+08:00', endAt: '2026-11-06T12:00:00+08:00', leaveType: 'personal', reason: '改时间' }
+  }, editAgainRes);
+  assert.equal(editAgainRes.statusCode, 409);
+  assert.match(editAgainRes.body.error, /取消待审批/);
+});
+
+test('cancel approval: rejecting keeps the request, approving turns it into 已取消', async t => {
+  const tenantId = id(), applicantId = id(), managerId = id();
+  const tenant = { settings: { attendanceEnabled: true, attendanceCalendarYears: [2026] } };
+  const { _coordination: ledgerCoordination } = require('../controllers/api/attendance-ledger');
+  t.mock.method(ledgerCoordination, 'acquireMonthMutationLock', async (tenant, month) => ({ month, token: `t-${month}` }));
+  t.mock.method(ledgerCoordination, 'releaseMonthMutationLock', async () => {});
+  t.mock.method(AttendanceMonthLedger, 'exists', async () => false);
+  t.mock.method(User, 'find', () => queryResult([]));
+  noticeWrites.length = 0;
+
+  const cancel = {
+    status: 'pending',
+    reason: '行程取消',
+    approvals: [{ approverId: managerId, role: 'manager', status: 'pending' }],
+    currentApproverId: managerId,
+    requestedAt: new Date('2026-11-02T01:00:00Z')
+  };
+  const record = approvedLeave({ tenantId, applicantId, managerId, overrides: { cancel } });
+  t.mock.method(AttendanceRequest, 'findOne', async () => record);
+
+  // ① 驳回：申请仍是已通过，并通知申请人「申请仍然有效」
+  const rejectUpdate = {};
+  t.mock.method(AttendanceRequest, 'findOneAndUpdate', async (filter, update) => {
+    Object.assign(rejectUpdate, update.$set);
+    return { ...record, cancel: { ...cancel, status: 'rejected', currentApproverId: null, decisionComment: '请先确认行程' } };
+  });
+  const rejectRes = response();
+  await attendance.reviewRequestCancel({
+    params: { id: String(record._id) }, tenantId, tenant, user: employee({ tenantId, userId: managerId }),
+    body: { decision: 'reject', comment: '请先确认行程' }
+  }, rejectRes);
+  assert.equal(rejectRes.statusCode, 200);
+  assert.equal(rejectUpdate['cancel.status'], 'rejected');
+  assert.equal(rejectUpdate.status, undefined, '驳回不改申请状态');
+  assert.equal(rejectUpdate.cancelledAt, undefined);
+  assert.equal(noticeWrites.length, 1);
+  assert.match(noticeWrites[0].title, /取消被驳回/);
+  assert.match(noticeWrites[0].body, /申请仍然有效/);
+
+  // ② 末级通过：申请置为已取消，台账口径随之退出（status 不再是 approved）
+  noticeWrites.length = 0;
+  t.mock.method(AttendanceRequest, 'findOne', async () => record);
+  const approveUpdate = {};
+  t.mock.method(AttendanceRequest, 'findOneAndUpdate', async (filter, update) => {
+    Object.assign(approveUpdate, update.$set);
+    return { ...record, ...update.$set, cancel: { ...cancel, status: 'approved', currentApproverId: null } };
+  });
+  const approveRes = response();
+  await attendance.reviewRequestCancel({
+    params: { id: String(record._id) }, tenantId, tenant, user: employee({ tenantId, userId: managerId }),
+    body: { decision: 'approve', comment: '同意' }
+  }, approveRes);
+  assert.equal(approveRes.statusCode, 200);
+  assert.equal(approveUpdate.status, 'cancelled');
+  assert.equal(approveUpdate.currentApproverId, null);
+  assert.ok(approveUpdate.cancelledAt instanceof Date);
+  assert.equal(approveUpdate['cancel.status'], 'approved');
+  assert.deepEqual(approveUpdate['cancel.approvals'].map(step => step.status), ['approved']);
+  assert.equal(approveUpdate['cancel.approvals'][0].comment, '同意');
+  assert.equal(noticeWrites.length, 1);
+  assert.match(noticeWrites[0].title, /申请已取消/);
+
+  // ③ 没轮到本人 / 单子已不是已通过时不给审
+  t.mock.method(AttendanceRequest, 'findOne', async () => ({ ...record, cancel: { ...cancel, currentApproverId: id() } }));
+  const wrongApproverRes = response();
+  await attendance.reviewRequestCancel({
+    params: { id: String(record._id) }, tenantId, tenant, user: employee({ tenantId, userId: managerId }),
+    body: { decision: 'approve' }
+  }, wrongApproverRes);
+  assert.equal(wrongApproverRes.statusCode, 409);
+});
+
+test('withdrawing a pending cancel restores the approved request', async t => {
+  const tenantId = id(), applicantId = id(), managerId = id();
+  const record = approvedLeave({ tenantId, applicantId, managerId, overrides: { cancel: { status: 'pending', approvals: [], currentApproverId: managerId } } });
+  let filter, update;
+  t.mock.method(AttendanceRequest, 'findOneAndUpdate', async (where, change) => {
+    filter = where; update = change;
+    return { ...record, cancel: null };
+  });
+  const res = response();
+  await attendance.withdrawRequestCancel({ params: { id: String(record._id) }, tenantId, user: employee({ tenantId, userId: applicantId }) }, res);
+  assert.equal(res.statusCode, 200);
+  assert.equal(String(filter.applicantId), String(applicantId));
+  assert.equal(filter['cancel.status'], 'pending');
+  assert.equal(update.$set.cancel, null);
+});
+
+test('outing时段的规则：只允许同一天、且落在当天上班时间内', async t => {
+  const tenantId = id(), applicantId = id(), managerId = id(), requestId = id();
+  const tenant = { settings: { attendanceEnabled: true, attendanceCalendarYears: [2026] } };
+  const applicant = employee({ tenantId, userId: applicantId, managerId });
+  t.mock.method(User, 'findOne', async () => ({ _id: managerId, status: 'active' }));
+  mockSubmissionLock(t);
+  t.mock.method(AttendanceRequest, 'create', async document => ({ _id: requestId, ...document, toObject() { return { _id: this._id, ...document }; } }));
+  const submit = async (startAt, endAt) => {
+    const req = requestFor(applicant, tenantId, null, null, 'outing');
+    req.tenant = tenant;
+    req.body = { type: 'outing', startAt, endAt, reason: '外出办事', location: '市民中心', contact: '李主任' };
+    const res = response();
+    await attendance.createRequest(req, res);
+    return res;
+  };
+
+  // 正常：默认工作时段 08:00–12:00 / 14:00–18:00，午休跨度也允许
+  assert.equal((await submit('2026-11-09T08:00:00+08:00', '2026-11-09T12:00:00+08:00')).statusCode, 201);
+  assert.equal((await submit('2026-11-09T11:00:00+08:00', '2026-11-09T15:00:00+08:00')).statusCode, 201, '跨午休的外勤可以提交');
+
+  // 跨天 → 拒绝（外勤是当天上班时间外出，不是出差）
+  const crossDay = await submit('2026-11-09T14:00:00+08:00', '2026-11-10T10:00:00+08:00');
+  assert.equal(crossDay.statusCode, 400);
+  assert.match(crossDay.body.error, /同一天/);
+
+  // 早于上班 / 晚于下班 → 拒绝
+  const tooEarly = await submit('2026-11-09T07:00:00+08:00', '2026-11-09T11:00:00+08:00');
+  assert.equal(tooEarly.statusCode, 400);
+  assert.match(tooEarly.body.error, /上班时间内/);
+  const tooLate = await submit('2026-11-09T16:00:00+08:00', '2026-11-09T19:00:00+08:00');
+  assert.equal(tooLate.statusCode, 400);
+  assert.match(tooLate.body.error, /上班时间内/);
+
+  // 休息日 → 拒绝（2026-11-01 是周日）
+  const weekend = await submit('2026-11-01T09:00:00+08:00', '2026-11-01T11:00:00+08:00');
+  assert.equal(weekend.statusCode, 400);
+  assert.match(weekend.body.error, /工作日/);
+});

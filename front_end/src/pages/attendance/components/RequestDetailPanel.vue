@@ -16,7 +16,7 @@ const props = defineProps<{
   row: AttendanceRequest
   /** 申请单 id，用于拼附件下载的 key */
   rowId: string
-  /** 父组件算好的展示文本：类型 / 申请人 / 时段 / 时长 / 事由 / 部门 */
+  /** 父组件算好的展示文本：类型 / 申请人 / 时段 / 时长 / 事由 / 部门，以及请假修改的差异 */
   display: {
     kind: string
     applicant: string
@@ -24,6 +24,20 @@ const props = defineProps<{
     duration: string
     detail: string
     department: string
+    edit?: {
+      statusLabel: string
+      requestedAt: string
+      changes: { label: string, from: string, to: string }[]
+      waiting: string
+      comment: string
+    } | null
+    cancel?: {
+      statusLabel: string
+      requestedAt: string
+      reason: string
+      waiting: string
+      comment: string
+    } | null
   }
   /** 轮到我审且仍是待审批状态：出审批意见与通过 / 驳回 */
   canReview: boolean
@@ -53,6 +67,26 @@ const comment = ref('')
       <span v-if="props.row.contact"> · 对接：{{ props.row.contact }}</span>
       <span v-if="props.row.workContent && props.row.type !== 'leave'"> · 工作内容：{{ props.row.workContent }}</span>
     </p>
+    <div v-if="props.display.edit" class="space-y-1 rounded-md border bg-background px-3 py-2 text-xs">
+      <p class="font-medium text-foreground">
+        {{ props.display.edit.statusLabel }}
+        <span class="font-normal text-muted-foreground">{{ props.display.edit.requestedAt }} 提交</span>
+      </p>
+      <p v-for="change in props.display.edit.changes" :key="change.label" class="text-muted-foreground">
+        {{ change.label }}：<span class="line-through">{{ change.from }}</span> → <span class="text-foreground">{{ change.to }}</span>
+      </p>
+      <p v-if="props.display.edit.waiting" class="text-muted-foreground">{{ props.display.edit.waiting }}</p>
+      <p v-if="props.display.edit.comment" class="text-muted-foreground">意见：{{ props.display.edit.comment }}</p>
+    </div>
+    <div v-if="props.display.cancel" class="space-y-1 rounded-md border bg-background px-3 py-2 text-xs">
+      <p class="font-medium text-foreground">
+        {{ props.display.cancel.statusLabel }}
+        <span class="font-normal text-muted-foreground">{{ props.display.cancel.requestedAt }} 提交</span>
+      </p>
+      <p v-if="props.display.cancel.reason" class="text-muted-foreground">原因：{{ props.display.cancel.reason }}</p>
+      <p v-if="props.display.cancel.waiting" class="text-muted-foreground">{{ props.display.cancel.waiting }}</p>
+      <p v-if="props.display.cancel.comment" class="text-muted-foreground">意见：{{ props.display.cancel.comment }}</p>
+    </div>
     <div v-if="props.row.attachments?.length" class="flex flex-wrap items-center gap-1 pt-1">
       <span class="mr-1 text-xs text-muted-foreground">附件</span>
       <Button

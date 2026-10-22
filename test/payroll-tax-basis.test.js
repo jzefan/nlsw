@@ -70,11 +70,48 @@ test('计税基数累计往月有效版本，本月只用来判断任职月数',
   // 累计收入按「合计应发（不含社保公积金）」口径：8000 + (8000 − 200)
   assert.equal(data.cumulativeIncomeCents, 1_580_000);
   assert.equal(data.cumulativeSpecialDeductionCents, 181_000);
+  assert.equal(data.cumulativeAdditionalDeductionCents, 0);
   assert.equal(data.cumulativeWithheldTaxCents, 9_800);
   assert.deepEqual(data.months, [
-    { month: '2026-02', source: 'published', incomeCents: 800_000, specialDeductionCents: 90_500, incomeTaxCents: 5_000 },
-    { month: '2026-03', source: 'draft', incomeCents: 780_000, specialDeductionCents: 90_500, incomeTaxCents: 4_800 },
+    { month: '2026-02', source: 'published', incomeCents: 800_000, specialDeductionCents: 90_500, additionalDeductionCents: 0, incomeTaxCents: 5_000 },
+    { month: '2026-03', source: 'draft', incomeCents: 780_000, specialDeductionCents: 90_500, additionalDeductionCents: 0, incomeTaxCents: 4_800 },
   ]);
+});
+
+test('专项附加扣除按有符号逐月累计：正数减少应纳税所得额，负数冲回', async t => {
+  const tenantId = id();
+  const employeeId = id();
+  t.mock.method(PayrollStatement, 'find', () => query([
+    // 2 月：正常扣除 2000 元
+    { employeeId, month: '2026-02', currentPublishedRevision: 1, revisions: [{ revision: 1, components: components({ basicPayCents: 800_000, specialAdditionalDeductionCents: 200_000 }) }] },
+    // 3 月：当月冲回 500 元（负数），累计里跟着减
+    { employeeId, month: '2026-03', currentPublishedRevision: 1, revisions: [{ revision: 1, components: components({ basicPayCents: 800_000, specialAdditionalDeductionCents: -50_000 }) }] },
+    // 本月 4 月：不进累计
+    { employeeId, month: '2026-04', currentPublishedRevision: null, revisions: [], draft: { components: components({ basicPayCents: 800_000, specialAdditionalDeductionCents: 200_000 }) } },
+  ]));
+  const res = response();
+  await payroll.getTaxBasis(request(tenantId, reader(tenantId), { employeeId, month: '2026-04' }), res);
+  assert.equal(res.statusCode, 200);
+  const data = res.body.data;
+  assert.equal(data.cumulativeAdditionalDeductionCents, 150_000);
+  // 专项附加扣除与「累计专项扣除（三险一金个人）」是两个独立的累计，别互相污染
+  assert.equal(data.cumulativeSpecialDeductionCents, 0);
+  assert.deepEqual(data.months.map(item => [item.month, item.additionalDeductionCents]), [['2026-02', 200_000], ['2026-03', -50_000]]);
+});
+
+test('老工资条没有专项附加扣除字段时按 0 累计', async t => {
+  const tenantId = id();
+  const employeeId = id();
+  const legacy = components({ basicPayCents: 800_000 });
+  delete legacy.specialAdditionalDeductionCents;
+  t.mock.method(PayrollStatement, 'find', () => query([
+    { employeeId, month: '2026-02', currentPublishedRevision: 1, revisions: [{ revision: 1, components: legacy }] },
+  ]));
+  const res = response();
+  await payroll.getTaxBasis(request(tenantId, reader(tenantId), { employeeId, month: '2026-03' }), res);
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.data.cumulativeAdditionalDeductionCents, 0);
+  assert.equal(res.body.data.months[0].additionalDeductionCents, 0);
 });
 
 test('本年度没有往月工资条时按 1 个月计，累计全为 0', async t => {
@@ -89,6 +126,7 @@ test('本年度没有往月工资条时按 1 个月计，累计全为 0', async 
     serviceMonths: 1,
     cumulativeIncomeCents: 0,
     cumulativeSpecialDeductionCents: 0,
+    cumulativeAdditionalDeductionCents: 0,
     cumulativeWithheldTaxCents: 0,
     months: [],
   });

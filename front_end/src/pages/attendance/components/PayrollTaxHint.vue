@@ -54,11 +54,13 @@ const detailRows = computed(() => {
   if (!breakdown) return rows
   const historyIncome = rows.reduce((sum, row) => sum + row.incomeCents, 0)
   const historySpecial = rows.reduce((sum, row) => sum + row.specialDeductionCents, 0)
+  const historyAdditional = rows.reduce((sum, row) => sum + (row.additionalDeductionCents ?? 0), 0)
   rows.push({
     month: breakdown.month,
     source: 'draft' as const,
     incomeCents: breakdown.cumulativeIncomeCents - historyIncome,
     specialDeductionCents: breakdown.cumulativeSpecialDeductionCents - historySpecial,
+    additionalDeductionCents: breakdown.cumulativeAdditionalDeductionCents - historyAdditional,
     incomeTaxCents: breakdown.payableTaxCents,
     current: true,
   })
@@ -174,7 +176,8 @@ function formatYuan(cents: number | null) {
                     <tr class="text-left text-muted-foreground">
                       <th class="py-1 pr-1 font-normal">月份</th>
                       <th class="py-1 pr-1 text-right font-normal">收入</th>
-                      <th class="py-1 pr-1 text-right font-normal">个人社保公积金</th>
+                      <th class="py-1 pr-1 text-right font-normal">社保公积金</th>
+                      <th class="py-1 pr-1 text-right font-normal">专项附加扣除</th>
                       <th class="py-1 text-right font-normal">已扣个税</th>
                     </tr>
                   </thead>
@@ -187,6 +190,7 @@ function formatYuan(cents: number | null) {
                       </td>
                       <td class="py-1 pr-1 text-right whitespace-nowrap">{{ formatCents(row.incomeCents) }}</td>
                       <td class="py-1 pr-1 text-right whitespace-nowrap">{{ formatCents(row.specialDeductionCents) }}</td>
+                      <td class="py-1 pr-1 text-right whitespace-nowrap">{{ formatCents(row.additionalDeductionCents) }}</td>
                       <td class="py-1 text-right whitespace-nowrap">{{ formatCents(row.incomeTaxCents) }}</td>
                     </tr>
                   </tbody>
@@ -227,8 +231,9 @@ function formatYuan(cents: number | null) {
 
           <p class="text-muted-foreground">
             口径：累计收入 = 收入合计 − 病假/事假/旷工扣款；累计专项扣除 = 个人社保 + 个人公积金；
+            累计专项附加扣除 = 各月录入的专项附加扣除之和（子女教育、住房贷款利息、赡养老人等，填负数按负值累计）。
             累计减除费用 = 5000 元/月 × 当年截至本月在本单位的任职受雇月份数（本系统按「本年度首个有工资条的月份起连续计到本月」，
-            本年度还没有往月工资条时按 1 个月计）。专项附加扣除（子女教育、住房贷款利息、赡养老人等）本系统暂未采集，按 0 计。
+            本年度还没有往月工资条时按 1 个月计）。专项附加扣除只减应纳税所得额，不从实发工资里扣。
             已撤回且没有草稿的月份没有有效金额，不计入累计。计算结果仅供参考，多扣少扣可在年度汇算清缴时调整。
           </p>
         </template>

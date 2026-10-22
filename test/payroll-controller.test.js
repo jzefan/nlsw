@@ -190,6 +190,31 @@ test('a draft correction retains latest published totals in company aggregates',
   assert.equal(res.body.data.totals.draftCount, 1);
 });
 
+test('老工资条缺专项附加扣除字段时补 0，不留 undefined', async t => {
+  const tenantId = id();
+  const employeeId = id();
+  // 加「专项附加扣除」之前存下的记录：components 里没有这个键
+  const legacyComponents = emptyComponents();
+  delete legacyComponents.specialAdditionalDeductionCents;
+  const statement = {
+    employeeId, month: '2026-01', currentPublishedRevision: 1, payments: [], employee: { employeeNo: 'E-1', name: '员工', department: '物流' },
+    revisions: [{ revision: 1, employee: { employeeNo: 'E-1', name: '员工', department: '物流' }, components: legacyComponents, totals: validatePayrollComponents(emptyComponents()).totals, publishedAt: new Date('2026-02-01T00:00:00Z') }],
+  };
+  t.mock.method(User, 'find', () => query([{ _id: employeeId, employeeNo: 'E-1', profile: { name: '员工' }, department: '物流', status: 'active' }]));
+  t.mock.method(PayrollStatement, 'find', () => query([statement]));
+  stubAttendanceDependencies(t);
+
+  const res = response();
+  await payroll.listStatements({ user: { _id: id(), tenantId, status: 'active', mustChangePassword: false, payrollRoles: ['finance'] }, tenantId, query: { month: '2026-01' } }, res);
+
+  assert.equal(res.statusCode, 200);
+  const row = res.body.data.rows[0];
+  assert.equal(row.components.specialAdditionalDeductionCents, 0, '有效期金额要补 0，不能是 undefined');
+  assert.equal(row.publishedComponents.specialAdditionalDeductionCents, 0, '已发布版本同样补 0');
+  // 补的是缺的键，原有金额不能被动过
+  assert.deepEqual(row.components.basicPayCents, legacyComponents.basicPayCents);
+});
+
 test('「不纳入薪资统计」的员工不进工资表与薪资设置的员工查询范围', async t => {
   const tenantId = id();
   const filters = [];

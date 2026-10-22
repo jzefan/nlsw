@@ -17,6 +17,7 @@ declare global {
   const THEMES: typeof import('../constants/themes').THEMES
   const THEMES_COLOR: typeof import('../constants/themes')['THEMES_COLOR']
   const THEME_PRIMARY_COLORS: typeof import('../constants/themes').THEME_PRIMARY_COLORS
+  const additionalDeductionLabel: typeof import('../constants/payroll-fields').additionalDeductionLabel
   const appealLabel: typeof import('../constants/attendance-labels').appealLabel
   const appealTypeLabels: typeof import('../constants/attendance-labels').appealTypeLabels
   const approvalKindLabels: typeof import('../stores/approvals').approvalKindLabels
@@ -66,10 +67,12 @@ declare global {
   const onUnmounted: typeof import('vue').onUnmounted
   const onUpdated: typeof import('vue').onUpdated
   const onWatcherCleanup: typeof import('vue').onWatcherCleanup
+  const payrollAdditionalDeductionOptions: typeof import('../constants/payroll-fields').payrollAdditionalDeductionOptions
   const payrollAttendanceDeductionKeys: typeof import('../constants/payroll-fields').payrollAttendanceDeductionKeys
   const payrollEmployeeDeductionKeys: typeof import('../constants/payroll-fields').payrollEmployeeDeductionKeys
   const payrollEmployerContributionKeys: typeof import('../constants/payroll-fields').payrollEmployerContributionKeys
   const payrollIncomeKeys: typeof import('../constants/payroll-fields').payrollIncomeKeys
+  const payrollTaxOnlyKeys: typeof import('../constants/payroll-fields').payrollTaxOnlyKeys
   const payrollTotalsLabels: typeof import('../constants/payroll-fields').payrollTotalsLabels
   const payslipColumns: typeof import('../constants/payroll-fields').payslipColumns
   const provide: typeof import('vue').provide
@@ -81,6 +84,7 @@ declare global {
   const shallowReadonly: typeof import('vue').shallowReadonly
   const shallowRef: typeof import('vue').shallowRef
   const showPayrollPayments: typeof import('../constants/payroll-fields').showPayrollPayments
+  const sortAdditionalDeductions: typeof import('../constants/payroll-fields').sortAdditionalDeductions
   const toRaw: typeof import('vue').toRaw
   const toRef: typeof import('vue').toRef
   const toRefs: typeof import('vue').toRefs
@@ -133,7 +137,7 @@ declare global {
   export type { Urgency } from '../composables/use-subscription-reminder'
   import('../composables/use-subscription-reminder')
   // @ts-ignore
-  export type { PayrollColumnGroup, PayrollColumn } from '../constants/payroll-fields'
+  export type { PayrollColumnGroup, PayrollColumn, PayrollAdditionalDeductionKey } from '../constants/payroll-fields'
   import('../constants/payroll-fields')
   // @ts-ignore
   export type { Permission } from '../constants/permissions'

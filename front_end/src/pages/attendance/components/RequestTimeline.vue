@@ -14,7 +14,7 @@ const props = defineProps<{ request: AttendanceRequest }>()
 
 const authStore = useAuthStore()
 
-const FINISHED_STATUSES = ['approved', 'rejected', 'withdrawn']
+const FINISHED_STATUSES = ['approved', 'rejected', 'withdrawn', 'cancelled']
 
 type Tone = 'done' | 'current' | 'rejected' | 'idle'
 
@@ -47,11 +47,22 @@ function applicantName(request: AttendanceRequest) {
 }
 
 const steps = computed<TimelineStep[]>(() => {
-  const request = props.request
+  // 修改 / 取消待审批时，时间线要展示**这次动作**的审批进度，否则会显示原申请那条已经走完的链，
+  // 审批人看到的「等待谁审批」也会对不上人。
+  const pendingEdit = String(props.request.edit?.status ?? '') === 'pending' ? props.request.edit : null
+  const pendingCancel = String(props.request.cancel?.status ?? '') === 'pending' ? props.request.cancel : null
+  const pendingAction = pendingCancel
+    ? { approvals: pendingCancel.approvals, requestedAt: pendingCancel.requestedAt, title: '提交取消' }
+    : pendingEdit
+      ? { approvals: pendingEdit.approvals, requestedAt: pendingEdit.requestedAt, title: '提交修改' }
+      : null
+  const request = pendingAction
+    ? { ...props.request, approvals: pendingAction.approvals ?? [], createdAt: pendingAction.requestedAt, status: 'pending' }
+    : props.request
   const finished = FINISHED_STATUSES.includes(String(request.status ?? ''))
   const list: TimelineStep[] = [{
     key: 'submitted',
-    title: '提交申请',
+    title: pendingAction ? pendingAction.title : '提交申请',
     tone: 'done',
     actor: applicantName(request),
     time: stamp(request.createdAt ?? request.created_at),
@@ -95,6 +106,20 @@ const steps = computed<TimelineStep[]>(() => {
 
   if (String(request.status) === 'withdrawn') {
     list.push({ key: 'withdrawn', title: '已撤回', tone: 'idle', actor: applicantName(request), time: stamp(request.withdrawnAt), state: '已撤回', comment: '' })
+  }
+  // 已取消：取消是上级审批通过后才生效的，所以单独补一步，并写明是谁批的
+  if (String(props.request.status) === 'cancelled') {
+    const cancelApprovals = props.request.cancel?.approvals ?? []
+    const agreed = cancelApprovals[cancelApprovals.length - 1]
+    list.push({
+      key: 'cancelled',
+      title: '已取消',
+      tone: 'idle',
+      actor: String(agreed?.approverName ?? '').trim(),
+      time: stamp(props.request.cancel?.decidedAt ?? props.request.cancelledAt),
+      state: '已取消',
+      comment: '',
+    })
   }
   return list
 })

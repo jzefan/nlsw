@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ChevronLeft, ChevronRight, Clock3, Paperclip, Plus, RotateCcw, X } from 'lucide-vue-next'
+import { Ban, ChevronLeft, ChevronRight, Clock3, Paperclip, PencilLine, Plus, RotateCcw, X } from 'lucide-vue-next'
 import { toast } from 'vue-sonner'
 
 import { useApprovalStore } from '@/stores/approvals'
@@ -20,13 +20,21 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import AttachmentPreviewDialog from '@/pages/attendance/components/AttachmentPreviewDialog.vue'
 import RequestDetailPanel from '@/pages/attendance/components/RequestDetailPanel.vue'
 import {
+  cancelAttendanceRequest,
   createAttendanceRequest,
   downloadAttendanceRequestAttachment,
   getAttendanceCalendar,
   getAttendanceRequests,
   reviewAttendanceRequest,
+  reviewAttendanceRequestCancel,
+  reviewAttendanceRequestEdit,
+  updateAttendanceRequest,
   withdrawAttendanceRequest,
+  withdrawAttendanceRequestCancel,
+  withdrawAttendanceRequestEdit,
   type AttendanceRequest,
+  type AttendanceRequestCancel,
+  type AttendanceRequestEdit,
   type AttendanceRequestKind,
 } from '@/services/api/attendance.api'
 import { canPreviewAttachment, formatFileSize } from '@/utils/attendance-attachments'
@@ -58,14 +66,30 @@ let approvalCountRequestId = 0
 /** 加班补偿方式的展示名，表单与列表共用一份。 */
 const compensationLabels: Record<string, string> = { comp_time: '调休', overtime_pay: '加班费', none: '无补偿' }
 
-const form = ref({ type: 'leave' as AttendanceRequestKind, leaveType: 'personal', startAt: '', endAt: '', reason: '', location: '', contact: '', workContent: '', compensation: 'none', occurredOn: '', appealType: 'lateWithin10' })
+const form = ref({ type: 'leave' as AttendanceRequestKind, leaveType: 'personal', startAt: '', endAt: '', reason: '', location: '', contact: '', workContent: '', compensation: 'none', occurredOn: '', appealType: 'lateWithin10', outingDate: '', outingStartHour: '08', outingEndHour: '18' })
 const calendarCache = ref<Record<number, { confirmed: boolean, defaultDays: { date: string, type: string }[], days: { date: string, type: string }[], workPeriods: { start: string, end: string }[], saturdayMorning: { enabled: boolean, periods: { start: string, end: string }[] } }>>({})
 const calendarRequests = new Map<number, Promise<void>>()
 const calendarGenerations = new Map<number, number>()
 const existingLeaveDates = ref(new Set<string>())
-const existingLeaveDatesLoading = ref(false)
 let existingLeaveDatesLoaded = false
 let existingLeaveDatesRequest: Promise<void> | undefined
+/**
+ * 我自己「审批中 / 已通过」的请假时段（与 existingLeaveDates 同一次拉取）。
+ * 日历标记与「当天已有请假」提醒都读它 —— **只作提醒，不再用来禁用日期**：
+ * 同一天可以再请（上午已请、下午回不来再补），时段是否重叠由后端判。
+ */
+const myLeaveWindows = ref<{ id: string, startAt: number, endAt: number, label: string }[]>([])
+/** 正在修改的申请 id：弹窗据此切到「修改」模式（预填原值、提交到修改接口）。 */
+const editingId = ref('')
+const isEditing = computed(() => Boolean(editingId.value))
+/** 取消弹窗：已通过的申请要填原因并等上级审批，所以单独一个小弹窗。 */
+const cancelTarget = ref<AttendanceRequest | null>(null)
+const cancelReason = ref('')
+const cancelSaving = ref(false)
+const cancelDialogOpen = computed({
+  get: () => Boolean(cancelTarget.value),
+  set: (open: boolean) => { if (!open) cancelTarget.value = null },
+})
 
 const isInbox = computed(() => props.view === 'inbox')
 const isHistory = computed(() => props.view === 'history')
@@ -106,6 +130,34 @@ const leaveNeedsGeneralManager = computed(() => {
   if (minutes === null || !minutesPerWorkday) return false
   return minutes > generalManagerThresholdDays * minutesPerWorkday
 })
+
+/**
+ * 当前选的时段与「我已有的请假」撞不撞：把同一天的已有请假时段列出来，让人自己错开。
+ * 只提醒、不拦截 —— 同一天本来就允许再请（上午已请、下午回不来再补），
+ * 真正判重叠的是后端（startAt < endAt 相交即 409）。
+ */
+const sameDayLeaveHint = computed(() => {
+  const { startAt, endAt, type } = form.value
+  if (type !== 'leave' || !startAt || !endAt) return null
+  const start = Date.parse(getWallClockIso(startAt))
+  const end = Date.parse(getWallClockIso(endAt))
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return null
+  const startKey = beijingDateKey(new Date(start).toISOString())
+  const endKey = beijingDateKey(new Date(end - 60000).toISOString())
+  const hits = myLeaveWindows.value.filter(item => {
+    // 修改时原申请自己的时段不算「已有请假」，否则一打开弹窗就提示重叠
+    if (editingId.value && String(item.id) === editingId.value) return false
+    const itemStartKey = beijingDateKey(new Date(item.startAt).toISOString())
+    const itemEndKey = beijingDateKey(new Date(item.endAt - 60000).toISOString())
+    return itemStartKey <= endKey && itemEndKey >= startKey
+  })
+  if (!hits.length) return null
+  return {
+    labels: hits.map(item => item.label).join('、'),
+    // 与后端同一条判据：时段相交就会被打回，先在界面上说清楚
+    overlaps: hits.some(item => item.startAt < end && item.endAt > start),
+  }
+})
 /** 类型名与面包屑共用 constants/attendance-labels 里那份，避免「请假/审批」两处对不上。 */
 const kindOptions: { value: AttendanceRequestKind, label: string }[] = (Object.keys(attendanceKindLabels) as AttendanceRequestKind[])
   .map(value => ({ value, label: attendanceKindLabels[value] }))
@@ -117,13 +169,17 @@ const leaveTypes = [
   { value: 'bereavement', label: '丧假' }, { value: 'parental', label: '育儿假' }, { value: 'compensatory', label: '调休' }, { value: 'other', label: '其他' },
 ]
 const statusLabels: Record<string, string> = {
-  pending: '审批中', awaiting_review: '审批中', approved: '已通过', rejected: '已驳回', withdrawn: '已撤回', draft: '草稿',
+  pending: '审批中', awaiting_review: '审批中', approved: '已通过', rejected: '已驳回', withdrawn: '已撤回', cancelled: '已取消', draft: '草稿',
 }
 const scopedTypeLabel = computed(() => kindOptions.find(item => item.value === scopedType.value)?.label ?? '')
 /** 「考勤申述」本身就是完整的单子名，不再拼「申请」二字（否则会出现「考勤申述申请」）。 */
 function requestTitle(label: string) {
   return scopedType.value === 'appeal' ? label : `${label}申请`
 }
+const dialogTitle = computed(() => {
+  if (isEditing.value) return `修改${attendanceKindLabels[form.value.type as AttendanceRequestKind] ?? ''}申请`
+  return scopedTypeLabel.value ? `新建${requestTitle(scopedTypeLabel.value)}` : '新建申请'
+})
 /** 「我的申请」的页面标题（审批视图只用顶部面包屑）。 */
 const listTitle = computed(() => (scopedTypeLabel.value ? requestTitle(scopedTypeLabel.value) : '我的申请'))
 /** 在「待我审批 / 审核记录」之间切换时保留当前类型，避免筛选条件被悄悄丢掉。 */
@@ -202,7 +258,9 @@ function getDurationLabel(row: AttendanceRequest) {
   if (type === 'appeal') return appealLabel(row.appealType)
   const minutes = requestMinutes(row)
   if (!minutes) return ''
-  if (type === 'overtime') return `${trimNumber(minutes / 60)} 小时`
+  // 加班与外勤都是当天内的时长，按小时看
+  if (type === 'overtime' || type === 'outing') return `${trimNumber(minutes / 60)} 小时`
+  // 出差按日历天数（含首尾）看
   if (type === 'fieldwork') {
     const from = beijingDateKey(row.startAt ?? row.start_at)
     const to = beijingDateKey(row.endAt ?? row.end_at)
@@ -222,7 +280,7 @@ function getDetail(row: AttendanceRequest) {
   if (row.type === 'leave' && getLeaveType(row)) details.unshift(getLeaveType(row))
   if (row.type === 'appeal' && appealLabel(row.appealType)) details.unshift(appealLabel(row.appealType))
   if (row.type === 'overtime' && row.compensation) details.unshift(compensationLabels[row.compensation] ?? row.compensation)
-  if (row.type === 'fieldwork' && row.location) details.push(`地点：${row.location}`)
+  if ((row.type === 'fieldwork' || row.type === 'outing') && row.location) details.push(`地点：${row.location}`)
   if (row.type === 'overtime' && row.location) details.push(`地点：${row.location}`)
   return details.filter(Boolean).join(' · ') || '—'
 }
@@ -242,6 +300,31 @@ function formatDate(value: unknown) {
   const date = new Date(value)
   return Number.isNaN(date.valueOf()) ? value.replace('T', ' ') : new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).format(date)
 }
+/** 北京时间下的 HH:mm，与 beijingDateKey 配套用于时段文案。 */
+function beijingTimeKey(value: unknown) {
+  if (typeof value !== 'string' || !value) return ''
+  const date = new Date(value)
+  if (Number.isNaN(date.valueOf())) return ''
+  return new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hour12: false }).format(date)
+}
+/** 一条已有请假的展示文案：「10-16 08:00–12:00 事假（已通过）」，跨天时把结束日期也写出来。 */
+function leaveWindowLabel(startMs: number, endMs: number, leaveType: unknown, status: unknown) {
+  const startIso = new Date(startMs).toISOString()
+  const endIso = new Date(endMs).toISOString()
+  const sameDay = beijingDateKey(startIso) === beijingDateKey(new Date(endMs - 60000).toISOString())
+  const span = sameDay
+    ? `${beijingDateKey(startIso).slice(5)} ${beijingTimeKey(startIso)}–${beijingTimeKey(endIso)}`
+    : `${beijingDateKey(startIso).slice(5)} ${beijingTimeKey(startIso)}–${beijingDateKey(endIso).slice(5)} ${beijingTimeKey(endIso)}`
+  const typeLabel = leaveTypes.find(item => item.value === String(leaveType))?.label ?? '请假'
+  return `${span} ${typeLabel}（${statusLabels[String(status)] ?? String(status ?? '')}）`
+}
+/** 绝对时间 → 表单与选择器用的北京时间墙上时钟（YYYY-MM-DDTHH:mm），与 getWallClockIso 互为反函数。 */
+function toWallClockInput(value: unknown) {
+  if (typeof value !== 'string' || !value) return ''
+  const dateKey = beijingDateKey(value)
+  const time = beijingTimeKey(value)
+  return dateKey && time ? `${dateKey}T${time}` : ''
+}
 function getStatus(row: AttendanceRequest) {
   const status = String(row.status ?? 'pending')
   return statusLabels[status] ?? status
@@ -251,19 +334,154 @@ function isPending(row: AttendanceRequest) {
 }
 /** 详情面板要用的展示文本，桌面展开行与移动端卡片共用同一份。 */
 function rowDisplay(row: AttendanceRequest) {
+  const source = displaySource(row)
   return {
-    kind: getKind(row),
-    applicant: getApplicant(row),
-    period: getPeriod(row),
-    duration: getDurationLabel(row),
-    detail: getDetail(row),
-    department: applicantDepartment(row),
+    kind: getKind(source),
+    applicant: getApplicant(source),
+    period: getPeriod(source),
+    duration: getDurationLabel(source),
+    detail: getDetail(source),
+    department: applicantDepartment(source),
+    edit: editDisplay(row),
+    cancel: cancelDisplay(row),
   }
 }
 /** 展开 / 收起某条申请的详情（桌面与移动端共用同一个状态）。 */
 function toggleDetail(row: AttendanceRequest) {
   const id = requestId(row)
   expandedId.value = expandedId.value === id ? '' : id
+}
+
+/**
+ * 收件箱里「修改待审批」的那一行，主列直接展示**改后**的时段、时长与事由 —— 审批人要批的就是这份新内容；
+ * 「我的申请」仍显示当前生效的原值，改动差异写在详情里。
+ */
+function displaySource(row: AttendanceRequest) {
+  const edit = row.edit
+  if (!isInbox.value || String(edit?.status ?? '') !== 'pending') return row
+  return {
+    ...row,
+    leaveType: edit?.leaveType ?? row.leaveType,
+    compensation: edit?.compensation ?? row.compensation,
+    startAt: edit?.startAt ?? row.startAt,
+    endAt: edit?.endAt ?? row.endAt,
+    durationMinutes: edit?.durationMinutes ?? row.durationMinutes,
+    location: edit?.location ?? row.location,
+    contact: edit?.contact ?? row.contact,
+    workContent: edit?.workContent ?? row.workContent,
+    reason: edit?.reason ?? row.reason,
+  } as AttendanceRequest
+}
+
+/** 可修改的类型：请假 / 加班 / 出差（申述是对既有异常的一次性核减，不开放修改）。 */
+const editableKinds = new Set<AttendanceRequestKind>(['leave', 'overtime', 'fieldwork', 'outing'])
+/** 「我的申请」里可修改的：本人已提交的请假 / 加班 / 出差 / 外勤，还在审批中或已通过。 */
+function canEdit(row: AttendanceRequest) {
+  if (isInbox.value || isHistory.value) return false
+  if (!editableKinds.has(String(row.type ?? row.kind ?? '') as AttendanceRequestKind)) return false
+  if (String(row.edit?.status ?? '') === 'pending') return false
+  if (String(row.cancel?.status ?? '') === 'pending') return false
+  return isPending(row) || String(row.status ?? '') === 'approved'
+}
+/** 有修改待审批时，本人可以撤销这次修改，回到原申请。 */
+function canWithdrawEdit(row: AttendanceRequest) {
+  return !isInbox.value && !isHistory.value && String(row.edit?.status ?? '') === 'pending'
+}
+/**
+ * 已通过的申请可以「取消」，但要上级审批通过才生效。审批中的单据走「撤回」，不出现这个入口。
+ * 与「修改」互斥：一边有待审批时另一边先藏起来，避免同一张单两条并行审批链。
+ */
+function canCancel(row: AttendanceRequest) {
+  if (isInbox.value || isHistory.value) return false
+  if (String(row.status ?? '') !== 'approved') return false
+  if (String(row.edit?.status ?? '') === 'pending') return false
+  return String(row.cancel?.status ?? '') !== 'pending'
+}
+/** 取消还在审批中时，本人可以撤销这次取消。 */
+function canWithdrawCancel(row: AttendanceRequest) {
+  return !isInbox.value && !isHistory.value && String(row.cancel?.status ?? '') === 'pending'
+}
+/** 状态旁的待审批标记：通过的修改 / 取消不再额外打标（列表里的值已经就是最终值）。 */
+function actionBadge(row: AttendanceRequest) {
+  if (String(row.cancel?.status ?? '') === 'pending') return '取消待审批'
+  if (String(row.edit?.status ?? '') === 'pending') return '修改待审批'
+  if (String(row.cancel?.status ?? '') === 'rejected') return '取消被驳回'
+  if (String(row.edit?.status ?? '') === 'rejected') return '修改被驳回'
+  return ''
+}
+/** 这一行轮到我审的是「修改」「取消」还是「原申请」；都不是就返回空。 */
+function reviewMode(row: AttendanceRequest): 'edit' | 'cancel' | 'request' | '' {
+  if (!isInbox.value) return ''
+  const userId = String(authStore.user?.id ?? '')
+  const cancel = row.cancel
+  if (String(cancel?.status ?? '') === 'pending') {
+    return String(cancel?.currentApproverId ?? '') === userId ? 'cancel' : ''
+  }
+  const edit = row.edit
+  if (String(edit?.status ?? '') === 'pending') {
+    return String(edit?.currentApproverId ?? '') === userId ? 'edit' : ''
+  }
+  return isPending(row) && String(row.currentApproverId ?? '') === userId ? 'request' : ''
+}
+
+/** 取消块的展示数据：状态、原因、在等谁审、驳回意见。 */
+function cancelDisplay(row: AttendanceRequest) {
+  const cancel = row.cancel
+  if (!cancel) return null
+  const status = String(cancel.status ?? '')
+  const waiting = (cancel.approvals ?? []).find(step => String(step.status ?? '') === 'pending')
+  const waitingLabel = waiting
+    ? (String(waiting.approverId ?? '') === String(authStore.user?.id ?? '') ? '等待您审批' : `等待 ${waiting.approverName || '审批人'} 审批`)
+    : ''
+  return {
+    statusLabel: status === 'pending' ? '取消待审批' : status === 'approved' ? '已取消' : '取消被驳回',
+    requestedAt: formatDate(cancel.requestedAt),
+    reason: String(cancel.reason ?? ''),
+    waiting: status === 'pending' ? waitingLabel : '',
+    comment: String(cancel.decisionComment ?? ''),
+  }
+}
+
+/** 修改块的展示数据：改了什么（原值 → 新值）、现在等谁审、驳回意见。 */
+function editDisplay(row: AttendanceRequest) {
+  const edit = row.edit
+  if (!edit) return null
+  const previous = edit.previous ?? {}
+  const leaveTypeLabel = (value: unknown) => leaveTypes.find(item => item.value === String(value))?.label ?? ''
+  const windowText = (start: unknown, end: unknown) => {
+    const from = formatDate(start)
+    const to = formatDate(end)
+    return from && to ? `${from} 至 ${to}` : ''
+  }
+  const changes: { label: string, from: string, to: string }[] = []
+  const change = (label: string, before: unknown, after: unknown, format?: (value: string) => string) => {
+    const from = String(before ?? '')
+    const to = String(after ?? '')
+    if (from === to) return
+    changes.push({ label, from: format ? format(from) : from, to: format ? format(to) : to })
+  }
+  const oldWindow = windowText(previous.startAt, previous.endAt)
+  const newWindow = windowText(edit.startAt, edit.endAt)
+  if (oldWindow && newWindow && oldWindow !== newWindow) changes.push({ label: '时间', from: oldWindow, to: newWindow })
+  // 各类型只比自己的字段：请假看类型，加班看补偿方式，出差看对接对象
+  change('类型', previous.leaveType, edit.leaveType, leaveTypeLabel)
+  change('补偿方式', previous.compensation, edit.compensation, value => compensationLabels[value] ?? value)
+  change('地点', previous.location, edit.location)
+  change('对接对象', previous.contact, edit.contact)
+  change('工作内容', previous.workContent, edit.workContent)
+  change('事由', previous.reason, edit.reason)
+  const waiting = (edit.approvals ?? []).find(step => String(step.status ?? '') === 'pending')
+  const waitingLabel = waiting
+    ? (String(waiting.approverId ?? '') === String(authStore.user?.id ?? '') ? '等待您审批' : `等待 ${waiting.approverName || '审批人'} 审批`)
+    : ''
+  const status = String(edit.status ?? '')
+  return {
+    statusLabel: status === 'pending' ? '修改待审批' : status === 'approved' ? '修改已通过' : '修改被驳回',
+    requestedAt: formatDate(edit.requestedAt),
+    changes,
+    waiting: status === 'pending' ? waitingLabel : '',
+    comment: String(edit.decisionComment ?? ''),
+  }
 }
 function extractRows(result: Record<string, unknown>) {
   const candidates = [result.requests, result.items, result.data]
@@ -284,7 +502,6 @@ function shanghaiDateKey(value: unknown) {
 async function loadExistingLeaveDates(refresh = false) {
   if (existingLeaveDatesLoaded && !refresh) return
   if (existingLeaveDatesRequest) return existingLeaveDatesRequest
-  existingLeaveDatesLoading.value = true
   const request = (async () => {
     try {
       const firstPage = await getAttendanceRequests('mine', 1, 100)
@@ -296,10 +513,23 @@ async function loadExistingLeaveDates(refresh = false) {
       }
 
       const dates = new Set<string>()
+      const windows: { id: string, startAt: number, endAt: number, label: string }[] = []
       for (const record of records) {
         if (record.type !== 'leave' || !['pending', 'awaiting_review', 'approved'].includes(String(record.status))) continue
-        const start = shanghaiDateKey(record.startAt ?? record.start_at)
-        const end = shanghaiDateKey(record.endAt ?? record.end_at)
+        const rawStart = record.startAt ?? record.start_at
+        const rawEnd = record.endAt ?? record.end_at
+        const startMs = typeof rawStart === 'string' ? Date.parse(rawStart) : NaN
+        const endMs = typeof rawEnd === 'string' ? Date.parse(rawEnd) : NaN
+        if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs) {
+          windows.push({
+            id: String(record.id ?? record._id ?? ''),
+            startAt: startMs,
+            endAt: endMs,
+            label: leaveWindowLabel(startMs, endMs, record.leaveType, record.status),
+          })
+        }
+        const start = shanghaiDateKey(rawStart)
+        const end = shanghaiDateKey(rawEnd)
         if (!start || !end || end < start) continue
         const cursor = new Date(`${start}T00:00:00.000Z`)
         const last = new Date(`${end}T00:00:00.000Z`)
@@ -308,12 +538,13 @@ async function loadExistingLeaveDates(refresh = false) {
           cursor.setUTCDate(cursor.getUTCDate() + 1)
         }
       }
+      windows.sort((first, second) => first.startAt - second.startAt)
+      myLeaveWindows.value = windows
       existingLeaveDates.value = dates
       existingLeaveDatesLoaded = true
     }
     finally {
       existingLeaveDatesRequest = undefined
-      existingLeaveDatesLoading.value = false
     }
   })()
   existingLeaveDatesRequest = request
@@ -465,6 +696,70 @@ function calculateLeavePreviewMinutes(startAt: string, endAt: string, start: num
   return Math.round(totalMinutes)
 }
 
+/**
+ * 外勤只选一天：日期 + 当天起止小时，拼成 startAt/endAt 后，时长预览、整点校验与提交都复用同一套逻辑。
+ * 小时选项取当天上班时段的头尾（默认 08:00–12:00 / 14:00–18:00 → 08 到 18），跨午休也允许。
+ */
+const outingHourOptions = computed(() => {
+  const date = form.value.outingDate
+  const year = date ? selectedYear(date) : new Date().getFullYear()
+  // 还没选日期时也给出可选小时（按租户的工作时段；日历没加载完就先用 08–18），否则下拉是空的
+  const intervals = date
+    ? calendarWorkdayIntervals(year, date)
+    : (calendarCache.value[year]?.workPeriods?.length ? calendarCache.value[year].workPeriods : [{ start: '08:00', end: '18:00' }])
+  if (!intervals?.length) return [] as string[]
+  const first = Math.min(...intervals.map(item => Number(item.start.slice(0, 2))))
+  const last = Math.max(...intervals.map(item => Number(item.end.slice(0, 2))))
+  const hours = new Set<string>()
+  for (let hour = first; hour <= last; hour++) hours.add(String(hour).padStart(2, '0'))
+  // 修改老单子时可能落在当前上班时段之外，别把已选的小时从下拉里弄丢
+  if (form.value.outingStartHour) hours.add(form.value.outingStartHour)
+  if (form.value.outingEndHour) hours.add(form.value.outingEndHour)
+  return [...hours].sort()
+})
+
+function syncOutingWindow() {
+  const { outingDate, outingStartHour, outingEndHour } = form.value
+  form.value.startAt = outingDate ? `${outingDate}T${outingStartHour}:00` : ''
+  form.value.endAt = outingDate ? `${outingDate}T${outingEndHour}:00` : ''
+}
+
+/** 选完外勤日期：确认是工作日，并把起止小时收进当天上班时间的头尾。 */
+async function updateOutingDate(value: string) {
+  form.value.outingDate = value
+  syncOutingWindow()
+  const year = selectedYear(value)
+  if (!year) return
+  try {
+    await ensureCalendar(year)
+    if (form.value.type !== 'outing' || form.value.outingDate !== value) return
+    if (!isCalendarWorkday(year, value)) {
+      form.value.outingDate = ''
+      syncOutingWindow()
+      toast.error('外勤日期必须是工作日')
+      return
+    }
+    const intervals = calendarWorkdayIntervals(year, value)
+    if (intervals?.length) {
+      const first = String(Math.min(...intervals.map(item => Number(item.start.slice(0, 2))))).padStart(2, '0')
+      const last = String(Math.max(...intervals.map(item => Number(item.end.slice(0, 2))))).padStart(2, '0')
+      if (form.value.outingStartHour < first) form.value.outingStartHour = first
+      if (form.value.outingEndHour > last) form.value.outingEndHour = last
+      if (form.value.outingStartHour >= form.value.outingEndHour) {
+        form.value.outingStartHour = first
+        form.value.outingEndHour = last
+      }
+    }
+    syncOutingWindow()
+  }
+  catch (error) { showError(error) }
+}
+
+function updateOutingHour(field: 'outingStartHour' | 'outingEndHour', value: string) {
+  form.value[field] = value
+  syncOutingWindow()
+}
+
 /** 一个工作日的上班分钟数（等于当日工作时段之和），用于判断是否触发总经理终审。 */
 function calendarMinutesPerWorkday(year: number) {
   const calendar = calendarCache.value[year]
@@ -519,12 +814,15 @@ function isCalendarWorkday(year: number, date: string) {
 function isLeaveDateUnavailable(date: Date) {
   const year = date.getFullYear()
   const dateText = `${year}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
-  if (!existingLeaveDatesLoaded || existingLeaveDatesLoading.value || !calendarCache.value[year]) return true
-  return !isCalendarWorkday(year, dateText) || existingLeaveDates.value.has(dateText)
+  if (!calendarCache.value[year]) return true
+  // 只按工作日拦。**已有请假的日期不再禁用**：上午请了假、下午回不来还要补请，是同一天的两个时段，
+  // 时段是否重叠交给后端判（后端按 startAt/endAt 相交即拒），这里只把已有请假列出来提醒（sameDayLeaveHint）。
+  return !isCalendarWorkday(year, dateText)
 }
 
 function handleCalendarYearChange(year: number) {
-  if (form.value.type !== 'leave') return
+  // 请假与外勤都依赖工作日历（休息日不能选、外勤的小时选项也来自当天上班时段）
+  if (form.value.type !== 'leave' && form.value.type !== 'outing') return
   void ensureCalendar(year).catch(showError)
 }
 
@@ -548,6 +846,7 @@ async function validateLeaveDate(field: 'startAt' | 'endAt') {
 }
 
 function openCreate() {
+  editingId.value = ''
   form.value = {
     type: scopedType.value || 'leave',
     leaveType: 'personal',
@@ -561,9 +860,50 @@ function openCreate() {
     // 申述默认发生在今天（多数情况是当天的迟到/未打卡），申述类型默认最轻的一档
     occurredOn: beijingDateKey(new Date().toISOString()),
     appealType: 'lateWithin10',
+    // 外勤：只选一天 + 当天起止小时
+    outingDate: '',
+    outingStartHour: '08',
+    outingEndHour: '18',
   }
   attachmentFiles.value = []
   handleCalendarYearChange(new Date().getFullYear())
+  dialogOpen.value = true
+  void loadExistingLeaveDates(true).catch(showError)
+}
+
+/**
+ * 修改一条已提交的申请（请假 / 加班 / 出差）：用原值预填，提交后走一遍完整审批。
+ * 审批通过前列表、台账、工资都仍按原值；被驳回也保持原样。
+ */
+function openEdit(row: AttendanceRequest) {
+  const id = requestId(row)
+  const kind = String(row.type ?? row.kind ?? '') as AttendanceRequestKind
+  const startAt = toWallClockInput(row.startAt ?? row.start_at)
+  const endAt = toWallClockInput(row.endAt ?? row.end_at)
+  if (!id || !startAt || !endAt) {
+    toast.error('这条申请的时段读不出来，请稍后重试')
+    return
+  }
+  editingId.value = id
+  form.value = {
+    type: kind,
+    leaveType: row.leaveType || 'personal',
+    startAt,
+    endAt,
+    reason: row.reason ?? '',
+    location: row.location ?? '',
+    contact: row.contact ?? '',
+    workContent: row.workContent ?? '',
+    compensation: row.compensation || 'none',
+    occurredOn: beijingDateKey(new Date().toISOString()),
+    appealType: 'lateWithin10',
+    // 外勤只有一天：起止小时取自原时段，日期取开始那天
+    outingDate: kind === 'outing' ? startAt.slice(0, 10) : '',
+    outingStartHour: kind === 'outing' ? startAt.slice(11, 13) : '08',
+    outingEndHour: kind === 'outing' ? endAt.slice(11, 13) : '18',
+  }
+  attachmentFiles.value = []
+  handleCalendarYearChange(selectedYear(startAt))
   dialogOpen.value = true
   void loadExistingLeaveDates(true).catch(showError)
 }
@@ -616,6 +956,8 @@ watch(() => form.value.type, (type) => {
     if (form.value.startAt) void validateLeaveDate('startAt')
     if (form.value.endAt) void validateLeaveDate('endAt')
   }
+  // 外勤的日期选择也要先有工作日历（不选日期时先加载当年，否则日期全部是禁用的）
+  if (type === 'outing') handleCalendarYearChange(form.value.outingDate ? selectedYear(form.value.outingDate) : new Date().getFullYear())
 })
 
 /** 可预览的（PDF / 图片）打开预览弹窗，其余（Word / Excel）直接下载。 */
@@ -659,6 +1001,9 @@ async function submit() {
       toast.error('请选择发生日期')
       return
     }
+  } else if (submittedForm.type === 'outing' && !submittedForm.outingDate) {
+    toast.error('请选择外勤日期')
+    return
   } else if (!submittedForm.startAt || !submittedForm.endAt) {
     toast.error('请填写时间和事由')
     return
@@ -670,6 +1015,29 @@ async function submit() {
   if (submittedForm.type === 'fieldwork' && (!submittedForm.location.trim() || !submittedForm.contact.trim() || !submittedForm.workContent.trim())) {
     toast.error('请填写出差地点、对接对象和工作内容')
     return
+  }
+  if (submittedForm.type === 'outing' && (!submittedForm.location.trim() || !submittedForm.contact.trim())) {
+    toast.error('请填写外勤地点和对接对象')
+    return
+  }
+  if (submittedForm.type === 'outing') {
+    const year = selectedYear(submittedForm.outingDate)
+    try {
+      if (year) await ensureCalendar(year)
+    }
+    catch (error) { showError(error); return }
+    if (!year || !calendarCache.value[year]?.confirmed) {
+      toast.error('该年度工作日历尚未确认，暂不能提交外勤')
+      return
+    }
+    if (!isCalendarWorkday(year, submittedForm.outingDate)) {
+      toast.error('外勤日期必须是工作日')
+      return
+    }
+    if (submittedForm.outingStartHour >= submittedForm.outingEndHour) {
+      toast.error('结束时间须晚于开始时间')
+      return
+    }
   }
   // 申述没有时段，整点与先后顺序这两条只对有时段的类型生效
   if (!isAppeal) {
@@ -707,20 +1075,38 @@ async function submit() {
   }
   saving.value = true
   try {
-    await createAttendanceRequest({
-      type: submittedForm.type,
-      reason: submittedForm.reason.trim(),
-      // 申述报「发生日期 + 申述类型」，其余类型报起止时间
-      ...(isAppeal
-        ? { occurredOn: submittedForm.occurredOn, appealType: submittedForm.appealType }
-        : { startAt: getWallClockIso(submittedForm.startAt), endAt: getWallClockIso(submittedForm.endAt) }),
-      ...(submittedForm.type === 'leave' ? { leaveType: submittedForm.leaveType } : {}),
-      ...(submittedForm.type === 'fieldwork' ? { location: submittedForm.location.trim(), contact: submittedForm.contact.trim(), workContent: submittedForm.workContent.trim() } : {}),
-      ...(submittedForm.type === 'overtime' ? { location: submittedForm.location.trim(), workContent: submittedForm.workContent.trim(), compensation: submittedForm.compensation } : {}),
-    }, attachmentFiles.value)
-    if (submittedForm.type === 'leave') existingLeaveDatesLoaded = false
-    toast.success('申请已提交')
+    if (isEditing.value) {
+      await updateAttendanceRequest(editingId.value, {
+        startAt: getWallClockIso(submittedForm.startAt),
+        endAt: getWallClockIso(submittedForm.endAt),
+        reason: submittedForm.reason.trim(),
+        // 各类型只报自己的字段，和后端的校验口径一一对应
+        ...(submittedForm.type === 'leave' ? { leaveType: submittedForm.leaveType } : {}),
+        ...(submittedForm.type === 'overtime' ? { compensation: submittedForm.compensation, location: submittedForm.location.trim(), workContent: submittedForm.workContent.trim() } : {}),
+        ...(submittedForm.type === 'fieldwork' ? { location: submittedForm.location.trim(), contact: submittedForm.contact.trim(), workContent: submittedForm.workContent.trim() } : {}),
+        ...(submittedForm.type === 'outing' ? { location: submittedForm.location.trim(), contact: submittedForm.contact.trim() } : {}),
+      })
+      existingLeaveDatesLoaded = false
+      toast.success('修改已提交，审批通过后生效')
+    }
+    else {
+      await createAttendanceRequest({
+        type: submittedForm.type,
+        reason: submittedForm.reason.trim(),
+        // 申述报「发生日期 + 申述类型」，其余类型报起止时间
+        ...(isAppeal
+          ? { occurredOn: submittedForm.occurredOn, appealType: submittedForm.appealType }
+          : { startAt: getWallClockIso(submittedForm.startAt), endAt: getWallClockIso(submittedForm.endAt) }),
+        ...(submittedForm.type === 'leave' ? { leaveType: submittedForm.leaveType } : {}),
+        ...(submittedForm.type === 'fieldwork' ? { location: submittedForm.location.trim(), contact: submittedForm.contact.trim(), workContent: submittedForm.workContent.trim() } : {}),
+        ...(submittedForm.type === 'outing' ? { location: submittedForm.location.trim(), contact: submittedForm.contact.trim() } : {}),
+        ...(submittedForm.type === 'overtime' ? { location: submittedForm.location.trim(), workContent: submittedForm.workContent.trim(), compensation: submittedForm.compensation } : {}),
+      }, attachmentFiles.value)
+      if (submittedForm.type === 'leave') existingLeaveDatesLoaded = false
+      toast.success('申请已提交')
+    }
     dialogOpen.value = false
+    editingId.value = ''
     attachmentFiles.value = []
     page.value = 1
     await load()
@@ -742,12 +1128,68 @@ async function withdraw(row: AttendanceRequest) {
   finally { busyId.value = '' }
 }
 
-async function review(row: AttendanceRequest, decision: 'approve' | 'reject', comment = '') {
+async function withdrawEdit(row: AttendanceRequest) {
   const id = requestId(row)
   if (!id) return
   busyId.value = id
   try {
-    await reviewAttendanceRequest(id, decision, comment.trim())
+    await withdrawAttendanceRequestEdit(id)
+    toast.success('已撤销修改')
+    await load()
+  }
+  catch (error) { showError(error) }
+  finally { busyId.value = '' }
+}
+
+/** 打开取消弹窗：取消要上级审批，先让本人写清原因。 */
+function openCancel(row: AttendanceRequest) {
+  cancelTarget.value = row
+  cancelReason.value = ''
+}
+
+async function submitCancel() {
+  const row = cancelTarget.value
+  const id = row ? requestId(row) : ''
+  const reason = cancelReason.value.trim()
+  if (!id) return
+  if (!reason) {
+    toast.error('请填写取消原因')
+    return
+  }
+  cancelSaving.value = true
+  try {
+    await cancelAttendanceRequest(id, reason)
+    toast.success('取消已提交，上级审批通过后生效')
+    cancelTarget.value = null
+    cancelReason.value = ''
+    await load()
+  }
+  catch (error) { showError(error) }
+  finally { cancelSaving.value = false }
+}
+
+async function withdrawCancel(row: AttendanceRequest) {
+  const id = requestId(row)
+  if (!id) return
+  busyId.value = id
+  try {
+    await withdrawAttendanceRequestCancel(id)
+    toast.success('已撤销取消')
+    await load()
+  }
+  catch (error) { showError(error) }
+  finally { busyId.value = '' }
+}
+
+async function review(row: AttendanceRequest, decision: 'approve' | 'reject', comment = '') {
+  const id = requestId(row)
+  if (!id) return
+  const mode = reviewMode(row)
+  busyId.value = id
+  try {
+    if (mode === 'edit') await reviewAttendanceRequestEdit(id, decision, comment.trim())
+    else if (mode === 'cancel') await reviewAttendanceRequestCancel(id, decision, comment.trim())
+    else await reviewAttendanceRequest(id, decision, comment.trim())
     toast.success(decision === 'approve' ? '已通过' : '已驳回')
     // 刚审完一条：侧栏角标与页面待办链接立刻跟着减，不用等下一次轮询
     void approvalStore.refresh()
@@ -830,19 +1272,20 @@ onBeforeUnmount(() => {
               <span class="shrink-0 text-sm font-medium">{{ getKind(row) }}</span>
               <span v-if="isInbox || isHistory" class="min-w-0 truncate text-xs text-muted-foreground">{{ getApplicant(row) || '—' }}</span>
               <span class="flex-1" />
+              <Badge v-if="actionBadge(row)" variant="outline" class="shrink-0 text-muted-foreground">{{ actionBadge(row) }}</Badge>
               <Badge variant="outline" class="shrink-0" :class="isPending(row) ? 'text-amber-700 dark:text-amber-400' : ''">{{ getStatus(row) }}</Badge>
             </div>
             <p class="mt-1 text-xs text-muted-foreground">
-              {{ getPeriod(row) }}<span v-if="getDurationLabel(row)"> · {{ getDurationLabel(row) }}</span>
+              {{ getPeriod(displaySource(row)) }}<span v-if="getDurationLabel(displaySource(row))"> · {{ getDurationLabel(displaySource(row)) }}</span>
             </p>
-            <p class="mt-0.5 line-clamp-2 text-xs text-muted-foreground">{{ getDetail(row) }}</p>
+            <p class="mt-0.5 line-clamp-2 text-xs text-muted-foreground">{{ getDetail(displaySource(row)) }}</p>
             <p v-if="isHistory" class="mt-1 text-xs text-muted-foreground">
               我的审核：<span :class="getMyReviewStatus(row) === '已驳回' ? 'text-destructive' : 'text-emerald-700 dark:text-emerald-400'">{{ getMyReviewStatus(row) }}</span>
             </p>
           </button>
           <div class="flex items-center justify-end gap-2 border-t px-3 py-2">
             <Button
-              v-if="isInbox && isPending(row)"
+              v-if="reviewMode(row)"
               variant="outline"
               size="sm"
               :aria-expanded="expandedId === requestId(row)"
@@ -861,6 +1304,46 @@ onBeforeUnmount(() => {
               {{ expandedId === requestId(row) ? '收起' : '详情' }}
             </Button>
             <Button
+              v-if="canWithdrawEdit(row)"
+              variant="ghost"
+              size="sm"
+              class="text-muted-foreground"
+              :disabled="busyId === requestId(row)"
+              @click="withdrawEdit(row)"
+            >
+              撤销修改
+            </Button>
+            <Button
+              v-if="canEdit(row)"
+              variant="ghost"
+              size="sm"
+              class="text-muted-foreground"
+              :aria-label="`修改：${getKind(row)}`"
+              @click="openEdit(row)"
+            >
+              <PencilLine class="mr-1 size-3.5" />修改
+            </Button>
+            <Button
+              v-if="canWithdrawCancel(row)"
+              variant="ghost"
+              size="sm"
+              class="text-muted-foreground"
+              :disabled="busyId === requestId(row)"
+              @click="withdrawCancel(row)"
+            >
+              撤销取消
+            </Button>
+            <Button
+              v-if="canCancel(row)"
+              variant="ghost"
+              size="sm"
+              class="text-muted-foreground"
+              :aria-label="`取消：${getKind(row)}`"
+              @click="openCancel(row)"
+            >
+              <Ban class="mr-1 size-3.5" />取消
+            </Button>
+            <Button
               v-if="!isInbox && isPending(row)"
               variant="ghost"
               size="sm"
@@ -873,10 +1356,10 @@ onBeforeUnmount(() => {
           </div>
           <div v-if="expandedId === requestId(row)" class="border-t bg-muted/30 px-3 py-2">
             <RequestDetailPanel
-              :row="row"
+              :row="displaySource(row)"
               :row-id="requestId(row)"
               :display="rowDisplay(row)"
-              :can-review="isInbox && isPending(row)"
+              :can-review="Boolean(reviewMode(row))"
               :busy="busyId === requestId(row)"
               :downloading-attachment="downloadingAttachment"
               :comment-id="`review-comment-${requestId(row)}`"
@@ -916,14 +1399,27 @@ onBeforeUnmount(() => {
             <TableRow>
               <TableCell v-if="isInbox || isHistory" class="font-medium">{{ getApplicant(row) || '—' }}</TableCell>
               <TableCell>{{ getKind(row) }}</TableCell>
-              <TableCell class="whitespace-nowrap text-muted-foreground">{{ getPeriod(row) }}<span v-if="getDurationLabel(row)" class="ml-2">{{ getDurationLabel(row) }}</span></TableCell>
-              <TableCell class="max-w-[28rem] truncate">{{ getDetail(row) }}</TableCell>
-              <TableCell><Badge variant="outline" :class="isPending(row) ? 'text-amber-700 dark:text-amber-400' : ''">{{ getStatus(row) }}</Badge></TableCell>
+              <TableCell class="whitespace-nowrap text-muted-foreground">{{ getPeriod(displaySource(row)) }}<span v-if="getDurationLabel(displaySource(row))" class="ml-2">{{ getDurationLabel(displaySource(row)) }}</span></TableCell>
+              <TableCell class="max-w-[28rem] truncate">{{ getDetail(displaySource(row)) }}</TableCell>
+              <TableCell>
+                <div class="flex flex-wrap items-center gap-1">
+                  <Badge variant="outline" :class="isPending(row) ? 'text-amber-700 dark:text-amber-400' : ''">{{ getStatus(row) }}</Badge>
+                  <Badge v-if="actionBadge(row)" variant="outline" class="text-muted-foreground">{{ actionBadge(row) }}</Badge>
+                </div>
+              </TableCell>
               <TableCell v-if="isHistory"><Badge variant="outline" :class="getMyReviewStatus(row) === '已驳回' ? 'text-destructive' : 'text-emerald-700 dark:text-emerald-400'">{{ getMyReviewStatus(row) }}</Badge></TableCell>
               <TableCell class="text-right">
                 <div class="flex justify-end gap-1">
-                  <Button v-if="isInbox && isPending(row)" variant="outline" size="sm" class="cursor-pointer transition-colors hover:border-primary/40 hover:bg-accent hover:text-accent-foreground" :aria-expanded="expandedId === requestId(row)" @click="toggleDetail(row)">审核</Button>
+                  <Button v-if="reviewMode(row)" variant="outline" size="sm" class="cursor-pointer transition-colors hover:border-primary/40 hover:bg-accent hover:text-accent-foreground" :aria-expanded="expandedId === requestId(row)" @click="toggleDetail(row)">审核</Button>
                   <Button v-else variant="ghost" size="sm" class="h-7 px-2 text-muted-foreground" :aria-expanded="expandedId === requestId(row)" @click="toggleDetail(row)">{{ expandedId === requestId(row) ? '收起' : '详情' }}</Button>
+                  <Button v-if="canWithdrawEdit(row)" variant="ghost" size="sm" class="h-7 px-2 text-muted-foreground" :disabled="busyId === requestId(row)" @click="withdrawEdit(row)">撤销修改</Button>
+                  <Button v-if="canEdit(row)" variant="ghost" size="sm" class="h-7 px-2 text-muted-foreground" :aria-label="`修改：${getKind(row)}`" @click="openEdit(row)">
+                    <PencilLine class="mr-1 size-3.5" />修改
+                  </Button>
+                  <Button v-if="canWithdrawCancel(row)" variant="ghost" size="sm" class="h-7 px-2 text-muted-foreground" :disabled="busyId === requestId(row)" @click="withdrawCancel(row)">撤销取消</Button>
+                  <Button v-if="canCancel(row)" variant="ghost" size="sm" class="h-7 px-2 text-muted-foreground" :aria-label="`取消：${getKind(row)}`" @click="openCancel(row)">
+                    <Ban class="mr-1 size-3.5" />取消
+                  </Button>
                   <Button v-if="!isInbox && isPending(row)" variant="ghost" size="sm" class="h-7 px-2 text-muted-foreground" :disabled="busyId === requestId(row)" @click="withdraw(row)">
                     <RotateCcw class="mr-1 size-3.5" />撤回
                   </Button>
@@ -933,10 +1429,10 @@ onBeforeUnmount(() => {
             <TableRow v-if="expandedId === requestId(row)">
               <TableCell :colspan="isHistory ? 7 : isInbox ? 6 : 5" class="bg-muted/30">
                 <RequestDetailPanel
-                  :row="row"
+                  :row="displaySource(row)"
                   :row-id="requestId(row)"
                   :display="rowDisplay(row)"
-                  :can-review="isInbox && isPending(row)"
+                  :can-review="Boolean(reviewMode(row))"
                   :busy="busyId === requestId(row)"
                   :downloading-attachment="downloadingAttachment"
                   :comment-id="`review-comment-${requestId(row)}`"
@@ -960,11 +1456,16 @@ onBeforeUnmount(() => {
 
     <Dialog v-model:open="dialogOpen">
       <DialogContent class="max-h-[90vh] overflow-y-auto sm:max-w-xl">
-        <DialogHeader><DialogTitle>{{ scopedTypeLabel ? `新建${requestTitle(scopedTypeLabel)}` : '新建申请' }}</DialogTitle></DialogHeader>
+        <DialogHeader
+          ><DialogTitle>{{ dialogTitle }}</DialogTitle
+          ><p v-if="isEditing" class="text-xs text-muted-foreground">
+            提交后需重新审批；<span class="font-medium">通过前仍按原申请生效</span>，被驳回则保持原样。
+          </p></DialogHeader
+        >
         <form class="space-y-4" @submit.prevent="submit">
           <div class="grid gap-3 sm:grid-cols-3">
             <!-- 侧栏按类型分开入口后，弹窗类型固定为该入口的类型，避免新建出列表里看不到的申请 -->
-            <div v-if="!scopedTypeLabel" class="space-y-1.5 text-sm sm:col-span-3"><span>申请类型</span>
+            <div v-if="!scopedTypeLabel && !isEditing" class="space-y-1.5 text-sm sm:col-span-3"><span>申请类型</span>
               <Select v-model="form.type">
                 <SelectTrigger class="w-full" aria-label="申请类型"><SelectValue /></SelectTrigger>
                 <SelectContent><SelectItem v-for="option in kindOptions" :key="option.value" :value="option.value">{{ option.label }}</SelectItem></SelectContent>
@@ -985,8 +1486,40 @@ onBeforeUnmount(() => {
                 </Select>
               </div>
             </template>
-            <div v-if="form.type !== 'appeal'" class="space-y-1.5 text-sm sm:col-span-3"><span>开始时间</span><DateTimePicker :model-value="form.startAt" :minute-step="60" :max-value="form.endAt" :default-hour="form.type === 'leave' ? '08' : undefined" :disabled-date="form.type === 'leave' ? isLeaveDateUnavailable : undefined" :disabled-hint="form.type === 'leave' ? '请假起止日只能选工作日且未申请过请假的日期' : undefined" :date-indicator="form.type === 'leave' ? leaveDateIndicator : undefined" label="开始时间" @update:model-value="updateStartTime" @visible-year-change="handleCalendarYearChange" /></div>
-            <div v-if="form.type !== 'appeal'" class="space-y-1.5 text-sm sm:col-span-3"><span>结束时间</span><DateTimePicker :model-value="form.endAt" :minute-step="60" :min-value="form.startAt" :default-hour="form.type === 'leave' ? '18' : undefined" :disabled-date="form.type === 'leave' ? isLeaveDateUnavailable : undefined" :disabled-hint="form.type === 'leave' ? '请假起止日只能选工作日且未申请过请假的日期' : undefined" :date-indicator="form.type === 'leave' ? leaveDateIndicator : undefined" label="结束时间" @update:model-value="updateEndTime" @visible-year-change="handleCalendarYearChange" /></div>
+            <!-- 外勤只发生在当天：先选日期，再选当天的起止小时（跨午休也允许） -->
+            <template v-if="form.type === 'outing'">
+              <div class="space-y-1.5 text-sm sm:col-span-3"><span>日期</span>
+                <DatePicker
+                  :model-value="form.outingDate"
+                  :disabled-date="isLeaveDateUnavailable"
+                  disabled-hint="外勤日期只能是工作日"
+                  placeholder="选择日期"
+                  @update:model-value="updateOutingDate"
+                  @visible-year-change="handleCalendarYearChange"
+                />
+              </div>
+              <div class="space-y-1.5 text-sm"><span>开始时间</span>
+                <Select :model-value="form.outingStartHour" @update:model-value="value => updateOutingHour('outingStartHour', String(value))">
+                  <SelectTrigger class="w-full" aria-label="外勤开始时间"><SelectValue /></SelectTrigger>
+                  <SelectContent><SelectItem v-for="hour in outingHourOptions" :key="hour" :value="hour">{{ hour }} 时</SelectItem></SelectContent>
+                </Select>
+              </div>
+              <div class="space-y-1.5 text-sm"><span>结束时间</span>
+                <Select :model-value="form.outingEndHour" @update:model-value="value => updateOutingHour('outingEndHour', String(value))">
+                  <SelectTrigger class="w-full" aria-label="外勤结束时间"><SelectValue /></SelectTrigger>
+                  <SelectContent><SelectItem v-for="hour in outingHourOptions" :key="hour" :value="hour">{{ hour }} 时</SelectItem></SelectContent>
+                </Select>
+              </div>
+            </template>
+            <div v-else-if="form.type !== 'appeal'" class="space-y-1.5 text-sm sm:col-span-3"><span>开始时间</span><DateTimePicker :model-value="form.startAt" :minute-step="60" :max-value="form.endAt" :default-hour="form.type === 'leave' ? '08' : undefined" :disabled-date="form.type === 'leave' ? isLeaveDateUnavailable : undefined" :disabled-hint="form.type === 'leave' ? '请假起止日只能选工作日' : undefined" :date-indicator="form.type === 'leave' ? leaveDateIndicator : undefined" label="开始时间" @update:model-value="updateStartTime" @visible-year-change="handleCalendarYearChange" /></div>
+            <div v-if="form.type !== 'appeal' && form.type !== 'outing'" class="space-y-1.5 text-sm sm:col-span-3"><span>结束时间</span><DateTimePicker :model-value="form.endAt" :minute-step="60" :min-value="form.startAt" :default-hour="form.type === 'leave' ? '18' : undefined" :disabled-date="form.type === 'leave' ? isLeaveDateUnavailable : undefined" :disabled-hint="form.type === 'leave' ? '请假起止日只能选工作日' : undefined" :date-indicator="form.type === 'leave' ? leaveDateIndicator : undefined" label="结束时间" @update:model-value="updateEndTime" @visible-year-change="handleCalendarYearChange" /></div>
+            <div v-if="sameDayLeaveHint" class="space-y-0.5 text-xs sm:col-span-3">
+              <p :class="sameDayLeaveHint.overlaps ? 'text-destructive' : 'text-muted-foreground'">
+                当天已有请假：{{ sameDayLeaveHint.labels }}
+              </p>
+              <p v-if="sameDayLeaveHint.overlaps" class="text-destructive">与上面的时段重叠，请把时间错开后再提交。</p>
+              <p v-else class="text-muted-foreground">同一天可以再请，只要时段不重叠。</p>
+            </div>
             <div v-if="durationPreview" class="text-sm text-muted-foreground sm:col-span-3">
               预计时长：<span class="font-medium text-foreground">{{ durationPreview }}</span>
               <span v-if="leaveNeedsGeneralManager" class="ml-2 text-amber-700 dark:text-amber-400">超过 {{ generalManagerThresholdDays }} 个工作日，提交后需总经理终审</span>
@@ -1006,8 +1539,13 @@ onBeforeUnmount(() => {
               <label class="space-y-1.5 text-sm"><span>对接对象</span><Input v-model="form.contact" aria-label="出差对接对象" required /></label>
               <label class="space-y-1.5 text-sm sm:col-span-3"><span>工作内容</span><Textarea v-model="form.workContent" rows="2" aria-label="出差工作内容" required /></label>
             </template>
+            <!-- 外勤与出差同一套审批，只是不要求填写工作内容 -->
+            <template v-if="form.type === 'outing'">
+              <label class="space-y-1.5 text-sm"><span>地点</span><Input v-model="form.location" aria-label="外勤地点" required /></label>
+              <label class="space-y-1.5 text-sm"><span>对接对象</span><Input v-model="form.contact" aria-label="外勤对接对象" required /></label>
+            </template>
             <label class="space-y-1.5 text-sm sm:col-span-3"><span>事由</span><Textarea v-model="form.reason" rows="3" required /></label>
-            <div class="space-y-2 text-sm sm:col-span-3">
+            <div v-if="!isEditing" class="space-y-2 text-sm sm:col-span-3">
               <div class="flex flex-wrap items-center gap-2">
                 <input
                   ref="attachmentInput"
@@ -1031,11 +1569,28 @@ onBeforeUnmount(() => {
               </ul>
             </div>
           </div>
-      <p v-if="form.type === 'leave'" class="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground"><Clock3 class="size-3.5" />请假按小时填写；起止日须为工作日，跨休息日不计时。<span class="size-1.5 rounded-full bg-amber-600" aria-hidden="true" />日历中的标记表示已有待审批或已通过的请假日期，该日期不可再选。</p>
+      <p v-if="form.type === 'outing'" class="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground"><Clock3 class="size-3.5" />只填一天：选日期后填当天的起止时间，须在该日上班时间内。</p>
+      <p v-if="form.type === 'leave'" class="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground"><Clock3 class="size-3.5" />请假按小时填写；起止日须为工作日，跨休息日不计时。<span class="size-1.5 rounded-full bg-amber-600" aria-hidden="true" />日历中的标记表示那天已有待审批或已通过的请假；同一天可以再请（例：上午请了、下午回不来再补），只要时段不重叠。</p>
       <p v-else-if="form.type === 'appeal'" class="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground"><Clock3 class="size-3.5" />选发生异常的那一天与类型，说明当时情况并附上依据；批准后会在当月考勤台账核减对应次数。</p>
           <DialogFooter>
             <Button type="button" variant="outline" :disabled="saving" @click="dialogOpen = false">取消</Button>
-            <Button type="submit" :disabled="saving">{{ saving ? '提交中…' : '提交申请' }}</Button>
+            <Button type="submit" :disabled="saving">{{ saving ? '提交中…' : isEditing ? '提交修改' : '提交申请' }}</Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+
+    <Dialog v-model:open="cancelDialogOpen">
+      <DialogContent class="sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle>取消{{ cancelTarget ? requestTitle(getKind(cancelTarget)) : '申请' }}</DialogTitle>
+          <p class="text-xs text-muted-foreground">提交后需上级审批，通过后该申请才会失效。</p>
+        </DialogHeader>
+        <form class="space-y-3" @submit.prevent="submitCancel">
+          <label class="space-y-1.5 text-sm"><span>取消原因</span><Textarea v-model="cancelReason" rows="3" placeholder="例如：行程取消 / 时间有变" required /></label>
+          <DialogFooter>
+            <Button type="button" variant="outline" :disabled="cancelSaving" @click="cancelDialogOpen = false">返回</Button>
+            <Button type="submit" :disabled="cancelSaving">{{ cancelSaving ? '提交中…' : '提交取消' }}</Button>
           </DialogFooter>
         </form>
       </DialogContent>

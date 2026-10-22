@@ -18,6 +18,22 @@ function pushArr(arr, elem) {
   }
 }
 
+// 提单是否已经发生过配发：有运单引用、状态已过「待配发」，或剩余量小于块数
+// 状态取值有「已配发」「已配发N块」「部分配发」「已结算」等，统一按前缀判断
+const SHIPPED_STATUS_PREFIXES = ["已配发", "部分配发", "已结算", "已开票", "已回款"];
+
+function isBillShipped(bill) {
+  if (!bill) return false;
+  if (Array.isArray(bill.invoices) && bill.invoices.length > 0) return true;
+  const status = String(bill.status || "");
+  if (SHIPPED_STATUS_PREFIXES.some((prefix) => status.startsWith(prefix))) {
+    return true;
+  }
+  const blockNum = Number(bill.block_num) || 0;
+  const leftNum = Number(bill.left_num) || 0;
+  return blockNum > 0 && leftNum < blockNum;
+}
+
 function isInteger(n) {
   return n === +n && n === (n | 0);
 }
@@ -692,6 +708,23 @@ exports.updateBill = async (req, res) => {
         });
       }
 
+      // 已配发的提单不允许改开单名称（否则与已配发运单的 ship_name 脱节）
+      const current = await Bill.findOne(buildTenantQuery(req, { _id: id }))
+        .select("billing_name invoices block_num left_num status")
+        .lean()
+        .exec();
+      if (
+        current &&
+        String(current.billing_name || "").trim() !==
+          String(updateData.billing_name).trim() &&
+        isBillShipped(current)
+      ) {
+        return res.status(400).json({
+          ok: false,
+          error: "该提单已配发，不能修改开单名称；如确需修改，请先删除相关运单",
+        });
+      }
+
       let company = await Company.findOne(
         buildTenantQuery(req, { name: updateData.billing_name }),
       ).exec();
@@ -734,6 +767,33 @@ exports.updateBillsBatch = async (req, res) => {
       return res
         .status(400)
         .json({ ok: false, error: `不允许批量更新字段: ${field}` });
+    }
+
+    // 已配发的提单不允许批量改开单名称
+    if (field === "billing_name") {
+      const shippedCount = await Bill.countDocuments(
+        buildTenantQuery(req, {
+          _id: { $in: ids },
+          $or: [
+            { "invoices.0": { $exists: true } },
+            { status: { $regex: /^(已配发|部分配发|已结算|已开票|已回款)/ } },
+            {
+              $expr: {
+                $and: [
+                  { $gt: ["$block_num", 0] },
+                  { $lt: ["$left_num", "$block_num"] },
+                ],
+              },
+            },
+          ],
+        }),
+      ).exec();
+      if (shippedCount > 0) {
+        return res.status(400).json({
+          ok: false,
+          error: `选中的提单中有 ${shippedCount} 条已配发，不能修改开单名称；请先删除相关运单`,
+        });
+      }
     }
 
     const result = await Bill.updateMany(

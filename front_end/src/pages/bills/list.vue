@@ -311,6 +311,20 @@ function isSelected(bill: Bill) {
   return selectedBills.value.some(b => b._id === bill._id)
 }
 
+// 已配发的提单不允许改开单名称（与后端 updateBill 校验一致）
+const billingNameLocked = computed(() => {
+  const bill = editingBill.value as any
+  if (!bill)
+    return false
+  if (Array.isArray(bill.invoices) && bill.invoices.length > 0)
+    return true
+  if (/^(已配发|部分配发|已结算|已开票|已回款)/.test(String(bill.status || '')))
+    return true
+  const blockNum = Number(bill.block_num) || 0
+  const leftNum = Number(bill.left_num) || 0
+  return blockNum > 0 && leftNum < blockNum
+})
+
 // 打开编辑对话框
 function openEditDialog(bill: Bill) {
   editingBill.value = bill
@@ -369,7 +383,7 @@ async function saveEdit() {
     }
   }
   catch (e: any) {
-    toast.error('更新失败', { description: e.message })
+    toast.error('更新失败', { description: e?.response?.data?.error || e.message })
   }
 }
 
@@ -409,7 +423,7 @@ async function saveBatchEdit() {
     }
   }
   catch (e: any) {
-    toast.error('批量更新失败', { description: e.message })
+    toast.error('批量更新失败', { description: e?.response?.data?.error || e.message })
   }
 }
 
@@ -1144,7 +1158,8 @@ watch(
           </div>
           <div>
             <label class="text-sm font-medium">开单名称</label>
-            <SearchableCombobox v-model="editForm.billingName" :search-fn="searchCompanies" placeholder="选择客户" />
+            <SearchableCombobox v-model="editForm.billingName" :search-fn="searchCompanies" placeholder="选择客户" :disabled="billingNameLocked" />
+            <p v-if="billingNameLocked" class="mt-1 text-xs text-muted-foreground">已配发，开单名称不可修改</p>
           </div>
           <div>
             <label class="text-sm font-medium">牌号</label>

@@ -24,10 +24,12 @@ const {
   DEFAULT_WORK_PERIODS,
   calculateLeaveMinutes,
   isWorkdayAt,
+  workdayBoundsAt,
+  businessDate,
   sanitizeUser
 } = require('../../utils/attendance-permissions');
 
-const ALLOWED_TYPES = ['leave', 'overtime', 'fieldwork', 'appeal'];
+const ALLOWED_TYPES = ['leave', 'overtime', 'fieldwork', 'outing', 'appeal'];
 const ALLOWED_LEAVE_TYPES = ['personal', 'sick', 'annual', 'marriage', 'maternity', 'paternity', 'bereavement', 'parental', 'compensatory', 'other'];
 const ALLOWED_COMPENSATION = ['comp_time', 'overtime_pay', 'none'];
 /** 申述类型（= 考勤异常类型）白名单与中文名：与台账违纪扣减口径同一份定义。 */
@@ -47,7 +49,7 @@ const ATTACHMENT_EXTENSIONS = {
 };
 const activeLeaveSubmissionTokens = new Set();
 
-const ATTENDANCE_TYPE_LABELS = { leave: '请假', overtime: '加班', fieldwork: '出差', appeal: '考勤申述' };
+const ATTENDANCE_TYPE_LABELS = { leave: '请假', overtime: '加班', fieldwork: '出差', outing: '外勤', appeal: '考勤申述' };
 
 /** 取租户配置的时区偏移，配置坏了也不能影响通知本身。 */
 function tenantOffsetMinutes(tenant) {
@@ -112,6 +114,27 @@ async function notifyReviewOutcome(record, { tenantId, tenant, decision, comment
   }
   await notifyAttendance(tenantId, record.applicantId, 'attendance_approved',
     `${typeLabel}申请已通过`, summary, `/attendance/requests?type=${record.type}`);
+}
+
+/** 请假修改的结果通知：顺延提醒下一位审批人，走到末级才把结果告诉申请人。 */
+async function notifyEditOutcome(record, { tenantId, tenant, decision, comment, nextApproverId }) {
+  const offset = tenantOffsetMinutes(tenant);
+  const typeLabel = ATTENDANCE_TYPE_LABELS[record.type] || '考勤';
+  const summary = `${leaveWindowText(record.edit, offset)}｜${String(record.edit?.reason || '').slice(0, 60)}`;
+  if (nextApproverId) {
+    await notifyAttendance(tenantId, nextApproverId, 'attendance_pending',
+      `${record.applicant?.name || '同事'}的${typeLabel}修改待你审批`, summary,
+      `/attendance/approvals?type=${record.type}`);
+    return;
+  }
+  if (decision === 'reject') {
+    await notifyAttendance(tenantId, record.applicantId, 'attendance_rejected',
+      `${typeLabel}修改被驳回`, `${summary}｜驳回意见：${comment || '未填写'}｜原申请保持不变`,
+      `/attendance/requests?type=${record.type}`);
+    return;
+  }
+  await notifyAttendance(tenantId, record.applicantId, 'attendance_approved',
+    `${typeLabel}修改已通过`, summary, `/attendance/requests?type=${record.type}`);
 }
 
 function fail(res, status, error) {
@@ -234,9 +257,26 @@ function serializeRequest(request, approverNames) {
       ...approval,
       approverName: approverNames?.get(String(approval.approverId)) || ''
     })),
+    // 请假修改：未批准前主文档字段仍是原值，界面靠这段展示「原值 → 新值」与修改的审批进度
+    edit: data.edit ? {
+      ...data.edit,
+      approvals: (data.edit.approvals || []).map(approval => ({
+        ...approval,
+        approverName: approverNames?.get(String(approval.approverId)) || ''
+      }))
+    } : null,
+    // 取消：已通过的申请要等上级审批通过才真的失效，批准前仍是「已通过」
+    cancel: data.cancel ? {
+      ...data.cancel,
+      approvals: (data.cancel.approvals || []).map(approval => ({
+        ...approval,
+        approverName: approverNames?.get(String(approval.approverId)) || ''
+      }))
+    } : null,
     currentApproverId: data.currentApproverId,
     createdAt: data.createdAt,
-    updatedAt: data.updatedAt
+    updatedAt: data.updatedAt,
+    cancelledAt: data.cancelledAt
   };
 }
 
@@ -546,24 +586,39 @@ exports.updateCalendarDay = async (req, res) => {
   }
 };
 
-/** 特殊情况：每周六上午算工作日（法定节假日与调休上班日除外），是租户级开关、不按年度区分。 */
+/**
+ * 特殊情况：每周六算工作日（法定节假日与调休上班日除外），是租户级设置、不按年度区分。
+ * 周六的工作时段可以单独配置（start/end）；不传就沿用「从工作日时段里取第一段」的旧行为。
+ */
 exports.updateCalendarSaturdayMorning = async (req, res) => {
   try {
     const isOwner = req.user?.role === 'owner' || req.user?.userid === 'admin';
     if (!isOwner && (!hasAttendanceRole(req.user, 'attendance_admin') || !hasEmployeeTenantContext(req))) return fail(res, 403, '仅公司主账号或考勤管理员可维护工作日历');
     const enabled = req.body?.enabled;
-    if (typeof enabled !== 'boolean') return fail(res, 400, '周六上午上班取值无效');
+    if (typeof enabled !== 'boolean') return fail(res, 400, '周六上班取值无效');
+    const { start, end } = req.body || {};
+    let periods = null;
+    if (start !== undefined || end !== undefined) {
+      if (typeof start !== 'string' || typeof end !== 'string') return fail(res, 400, '周六上班时段要用 HH:MM 格式');
+      const validated = validateWorkPeriods([{ start, end }]);
+      if (!validated.ok) return fail(res, 400, validated.error);
+      periods = validated.periods;
+    }
     const tenant = req.tenant;
     if (!tenant) return fail(res, 403, '缺少租户配置');
     tenant.settings.attendanceSaturdayMorningWorkday = enabled;
     tenant.markModified('settings.attendanceSaturdayMorningWorkday');
+    if (periods) {
+      tenant.settings.attendanceSaturdayMorningPeriods = periods;
+      tenant.markModified('settings.attendanceSaturdayMorningPeriods');
+    }
     await tenant.save();
     const policy = getAttendancePolicy(tenant);
     return res.json({ ok: true, data: { enabled: policy.saturdayMorning, periods: policy.morningIntervals } });
   } catch (error) {
     console.error('attendance updateCalendarSaturdayMorning failed:', error);
     if (error?.name === 'VersionError') return fail(res, 409, '工作日历已被其他管理员更新，请刷新后重试');
-    return fail(res, 500, '更新周六上午上班设置失败');
+    return fail(res, 500, '更新周六上班设置失败');
   }
 };
 
@@ -708,7 +763,15 @@ exports.getApprovalAccess = async (req) => {
   if (String(req.tenant?.settings?.attendanceGeneralManagerDelegateId || '') === String(user._id)) return true;
   const [hasReports, hasAssignedRequest] = await Promise.all([
     User.exists({ tenantId, status: { $ne: 'disabled' }, role: { $ne: 'platform' }, managerId: user._id }),
-    AttendanceRequest.exists({ tenantId, 'approvals.approverId': user._id }),
+    // 原申请或请假修改的审批链上有我，都算我的待办入口
+    AttendanceRequest.exists({
+      tenantId,
+      $or: [
+        { 'approvals.approverId': user._id },
+        { 'edit.approvals.approverId': user._id },
+        { 'cancel.approvals.approverId': user._id }
+      ]
+    }),
   ]);
   return Boolean(hasReports || hasAssignedRequest);
 };
@@ -720,7 +783,12 @@ exports.getApprovalAccess = async (req) => {
 async function approverNameMap(records) {
   const list = (Array.isArray(records) ? records : [records]).filter(Boolean);
   const ids = new Set();
-  for (const record of list) for (const approval of record.approvals || []) if (approval.approverId) ids.add(String(approval.approverId));
+  for (const record of list) {
+    for (const approval of record.approvals || []) if (approval.approverId) ids.add(String(approval.approverId));
+    // 修改 / 取消的审批链也是审批链，时间线上同样要显示姓名
+    for (const approval of record.edit?.approvals || []) if (approval.approverId) ids.add(String(approval.approverId));
+    for (const approval of record.cancel?.approvals || []) if (approval.approverId) ids.add(String(approval.approverId));
+  }
   if (!ids.size) return new Map();
   const users = await User.find({ _id: { $in: [...ids] } }).select('profile.name userid').lean();
   return new Map(users.map(user => [String(user._id), user.profile?.name || user.userid || '']));
@@ -731,6 +799,208 @@ async function serializeRequestWithApprovers(record) {
   return serializeRequest(record, await approverNameMap(record));
 }
 
+/**
+ * 解析并校验「带时段」的申请内容（请假 / 加班 / 出差）：整点、先后、请假折算、
+ * 加班补偿方式、地点 / 对接对象 / 工作内容必填。新建与提交修改共用，避免两处规则漂移。
+ * 申述没有时段，不走这里。
+ * @returns {{ok: false, status: number, error: string} | {ok: true, startAt: Date, endAt: Date, durationMinutes: number, leaveAllocations: Array, hoursPerDay: number, fields: object}}
+ */
+function parseTimedRequestFields(type, body, tenant) {
+  const startAt = parseDate(body.startAt);
+  const endAt = parseDate(body.endAt);
+  if (!startAt || !endAt || endAt <= startAt) return { ok: false, status: 400, error: '请填写有效的开始和结束时间' };
+  if (startAt.getUTCMinutes() || endAt.getUTCMinutes() || startAt.getUTCSeconds() || startAt.getUTCMilliseconds() || endAt.getUTCSeconds() || endAt.getUTCMilliseconds()) {
+    return { ok: false, status: 400, error: '申请时间必须精确到整点' };
+  }
+  let durationMinutes, leaveAllocations = [], hoursPerDay = 24;
+  const fields = {};
+  if (type === 'leave') {
+    if (!ALLOWED_LEAVE_TYPES.includes(body.leaveType)) return { ok: false, status: 400, error: '请假类型无效' };
+    if (!isWorkdayAt(startAt.getTime(), tenant) || !isWorkdayAt(endAt.getTime(), tenant)) {
+      return { ok: false, status: 400, error: '请假开始和结束日期必须为工作日' };
+    }
+    const calculated = calculateLeaveMinutes(startAt, endAt, tenant);
+    durationMinutes = calculated.minutes;
+    leaveAllocations = calculated.allocations;
+    hoursPerDay = calculated.hoursPerDay;
+    if (durationMinutes <= 0) return { ok: false, status: 400, error: '所选时段没有工作时间' };
+    fields.leaveType = body.leaveType;
+    return { ok: true, startAt, endAt, durationMinutes, leaveAllocations, hoursPerDay, fields };
+  }
+  durationMinutes = Math.round((endAt - startAt) / 60000);
+  if (durationMinutes < 1 || durationMinutes > 366 * 24 * 60) return { ok: false, status: 400, error: '申请时长无效或超过一年' };
+  // 外勤是「上班时间外出」的申请：只发生在同一天，并且落在当天上班时间之内
+  if (type === 'outing') {
+    const bounds = workdayBoundsAt(startAt.getTime(), tenant);
+    if (!bounds) return { ok: false, status: 400, error: '外勤日期必须为工作日' };
+    if (businessDate(endAt.getTime(), getAttendancePolicy(tenant).offsetMinutes) !== bounds.date) {
+      return { ok: false, status: 400, error: '外勤只能申请同一天内的时段' };
+    }
+    if (startAt.getTime() < bounds.start || endAt.getTime() > bounds.end) {
+      return { ok: false, status: 400, error: '外勤时段必须在当天的上班时间内' };
+    }
+  }
+  if (type === 'overtime') {
+    if (!ALLOWED_COMPENSATION.includes(body.compensation)) return { ok: false, status: 400, error: '加班补偿方式无效' };
+    fields.compensation = body.compensation;
+  }
+  if (type === 'overtime' || type === 'fieldwork' || type === 'outing') {
+    const location = cleanText(body.location, 500, true);
+    if (!location) return { ok: false, status: 400, error: type === 'fieldwork' ? '请填写出差地点' : type === 'outing' ? '请填写外勤地点' : '请填写加班地点' };
+    fields.location = location;
+  }
+  if (type === 'overtime' || type === 'fieldwork') {
+    const workContent = cleanText(body.workContent, 2000, true);
+    if (!workContent) return { ok: false, status: 400, error: '请填写工作内容' };
+    fields.workContent = workContent;
+  }
+  if (type === 'fieldwork' || type === 'outing') {
+    const contact = cleanText(body.contact, 500, true);
+    if (!contact) return { ok: false, status: 400, error: type === 'outing' ? '请填写外勤对接对象' : '请填写出差对接对象' };
+    fields.contact = contact;
+  }
+  return { ok: true, startAt, endAt, durationMinutes, leaveAllocations, hoursPerDay, fields };
+}
+
+/** 修改后的新值写回主文档时要覆盖哪些字段：按类型取，避免把别的类型的字段冲成空。 */
+function editApplyFields(record) {
+  const edit = record.edit;
+  const fields = {
+    startAt: edit.startAt,
+    endAt: edit.endAt,
+    durationMinutes: edit.durationMinutes,
+    reason: edit.reason,
+  };
+  if (record.type === 'leave') {
+    fields.leaveType = edit.leaveType;
+    fields.leaveAllocations = edit.leaveAllocations;
+  }
+  if (record.type === 'overtime') fields.compensation = edit.compensation;
+  if (record.type === 'fieldwork' || record.type === 'outing') fields.contact = edit.contact;
+  if (record.type === 'overtime' || record.type === 'fieldwork' || record.type === 'outing') {
+    fields.location = edit.location;
+  }
+  if (record.type === 'overtime' || record.type === 'fieldwork') fields.workContent = edit.workContent;
+  return fields;
+}
+
+/** 可修改的申请类型：申述是针对既有考勤异常的一次性核减，改了就不再是同一件事。 */
+const EDITABLE_TYPES = ['leave', 'overtime', 'fieldwork', 'outing'];
+
+/** 与前端 RequestList 的 generalManagerThresholdDays 保持一致。 */
+const GENERAL_MANAGER_THRESHOLD_DAYS = 3;
+
+/**
+ * 按申请人身份与本次时长算出审批链。提交申请与提交修改共用同一份规则，
+ * 否则「改了时间后谁审」就会和「新建时谁审」对不上。
+ * @returns {{ok: true, approvals: Array<object>} | {ok: false, status: number, error: string}}
+ */
+async function resolveApprovalChain(user, tenantId, tenant, { type, durationMinutes, hoursPerDay = 24 }) {
+  const applicantIsGeneralManager = hasAttendanceRole(user, 'general_manager');
+  const applicantIsManager = hasAttendanceRole(user, 'manager');
+  const longLeaveNeedsGeneralManager = type === 'leave' && durationMinutes > GENERAL_MANAGER_THRESHOLD_DAYS * hoursPerDay * 60;
+  const requiresGeneralManager = applicantIsGeneralManager || applicantIsManager || longLeaveNeedsGeneralManager;
+  let generalManager = null;
+  if (requiresGeneralManager) {
+    const generalManagers = await User.find({ tenantId, status: { $ne: 'disabled' }, attendanceRoles: 'general_manager' })
+      .select('_id employeeNo managerId profile.name userid department title').limit(2);
+    if (generalManagers.length !== 1) {
+      // 设计约定：缺少审批人时禁止提交并提示补全配置，不自动通过（docs/plans/2026-09-23-attendance-payroll-design.md）。
+      const trigger = (applicantIsGeneralManager || applicantIsManager)
+        ? '经理和总经理的申请需要总经理终审'
+        : `请假超过 ${GENERAL_MANAGER_THRESHOLD_DAYS} 个工作日需要总经理终审`;
+      const fix = generalManagers.length > 1
+        ? '但公司当前有多名总经理，请只保留 1 名'
+        : '但公司当前没有在职总经理，请在「考勤设置 → 员工资料」为 1 名在职员工勾选「总经理」考勤角色';
+      return { ok: false, status: 409, error: `${trigger}，${fix}` };
+    }
+    generalManager = generalManagers[0];
+  }
+  const approvals = [];
+  if (applicantIsGeneralManager) {
+    const delegate = await getEmployeeUser(tenant?.settings?.attendanceGeneralManagerDelegateId, tenantId);
+    if (!delegate) return { ok: false, status: 409, error: '请先由公司主账号配置总经理代理审批人' };
+    if (String(delegate._id) === String(user._id)) return { ok: false, status: 409, error: '代理审批人不能是申请人本人' };
+    approvals.push({ approverId: delegate._id, role: 'general_manager_delegate', status: 'pending' });
+  } else if (applicantIsManager) {
+    if (String(generalManager._id) === String(user._id)) return { ok: false, status: 409, error: '总经理本人请由代理审批人处理' };
+    approvals.push({ approverId: generalManager._id, role: 'general_manager', status: 'pending' });
+  } else {
+    const manager = await getEmployeeUser(user.managerId, tenantId);
+    if (!manager || String(manager._id) === String(user._id)) return { ok: false, status: 409, error: '请先配置有效的直属经理' };
+    approvals.push({ approverId: manager._id, role: 'manager', status: 'pending' });
+    if (requiresGeneralManager && String(generalManager._id) !== String(manager._id)) {
+      approvals.push({ approverId: generalManager._id, role: 'general_manager', status: 'pending' });
+    }
+  }
+  return { ok: true, approvals };
+}
+
+/**
+ * 一张申请单会影响哪些月份的台账：请假优先用持久化的按天折算，没有时按起止月份铺开，
+ * 申述按「发生日期」所在月份。审批（含修改审批）与结账校验都读这一份，口径不能两处各写。
+ */
+function monthKeysForRequest(record) {
+  const monthKeys = new Set();
+  if (record.type === 'appeal') {
+    if (/^\d{4}-\d{2}-\d{2}$/.test(record.occurredOn || '')) monthKeys.add(record.occurredOn.slice(0, 7));
+    return monthKeys;
+  }
+  const allocations = record.leaveAllocations;
+  const validAllocations = record.type === 'leave' && Array.isArray(allocations) && allocations.length > 0 &&
+    allocations.every(item => /^\d{4}-\d{2}-\d{2}$/.test(item.date || '') && Number.isInteger(item.minutes) && item.minutes >= 0) &&
+    allocations.reduce((total, item) => total + item.minutes, 0) === record.durationMinutes;
+  if (validAllocations) {
+    for (const allocation of allocations) if (allocation.minutes > 0) monthKeys.add(allocation.date.slice(0, 7));
+    return monthKeys;
+  }
+  const first = new Date(record.startAt.getTime() + 8 * 60 * 60 * 1000);
+  const last = new Date(record.endAt.getTime() - 1 + 8 * 60 * 60 * 1000);
+  let cursor = new Date(Date.UTC(first.getUTCFullYear(), first.getUTCMonth(), 1));
+  const end = new Date(Date.UTC(last.getUTCFullYear(), last.getUTCMonth(), 1));
+  while (cursor <= end) {
+    monthKeys.add(`${cursor.getUTCFullYear()}-${String(cursor.getUTCMonth() + 1).padStart(2, '0')}`);
+    cursor = new Date(Date.UTC(cursor.getUTCFullYear(), cursor.getUTCMonth() + 1, 1));
+  }
+  return monthKeys;
+}
+
+/** 请假时段的一句话，通知与修改对比文案用：「10-19 10:00 ~ 10-19 12:00」。 */
+function leaveWindowText(record, offsetMinutes) {
+  return `${beijingTimestamp(record.startAt, offsetMinutes)} ~ ${beijingTimestamp(record.endAt, offsetMinutes)}`;
+}
+
+/** 有待审批修改时，原申请不能再单独审批（否则同一张单会出现两条并行审批链）。 */
+function hasPendingEdit(record) {
+  return record?.edit?.status === 'pending';
+}
+
+/** 已通过的申请正在等取消审批：批准前它仍然是「已通过」，台账与工资照常计。 */
+function hasPendingCancel(record) {
+  return record?.cancel?.status === 'pending';
+}
+
+/** 取消结果的通知：取消要走到末级审批才生效，驳回则申请保持已通过。 */
+async function notifyCancelOutcome(record, { tenantId, tenant, decision, comment, nextApproverId }) {
+  const offset = tenantOffsetMinutes(tenant);
+  const typeLabel = ATTENDANCE_TYPE_LABELS[record.type] || '考勤';
+  const summary = `${requestSummary(record, offset)}｜取消原因：${String(record.cancel?.reason || '').slice(0, 60)}`;
+  if (nextApproverId) {
+    await notifyAttendance(tenantId, nextApproverId, 'attendance_pending',
+      `${record.applicant?.name || '同事'}申请取消已通过的${typeLabel}`, summary,
+      `/attendance/approvals?type=${record.type}`);
+    return;
+  }
+  if (decision === 'reject') {
+    await notifyAttendance(tenantId, record.applicantId, 'attendance_rejected',
+      `${typeLabel}取消被驳回`, `${summary}｜驳回意见：${comment || '未填写'}｜申请仍然有效`,
+      `/attendance/requests?type=${record.type}`);
+    return;
+  }
+  await notifyAttendance(tenantId, record.applicantId, 'attendance_approved',
+    `${typeLabel}申请已取消`, summary, `/attendance/requests?type=${record.type}`);
+}
+
 exports.listRequests = async (req, res) => {
   try {
     const view = req.query.view || 'mine';
@@ -739,9 +1009,21 @@ exports.listRequests = async (req, res) => {
     const limit = Math.max(1, Math.min(100, Number.parseInt(req.query.limit, 10) || 20));
     const query = { tenantId: req.tenantId };
     if (view === 'mine') query.applicantId = req.user._id;
-    if (view === 'inbox') query.currentApproverId = req.user._id, query.status = 'pending';
+    if (view === 'inbox') {
+      // 收件箱三种待办：原申请轮到我审、修改轮到我审、已通过申请的取消轮到我审。
+      // 三者互斥（有修改或取消待审批时，原申请/另一种动作都不可再提交）。
+      query.$or = [
+        { status: 'pending', currentApproverId: req.user._id },
+        { 'edit.status': 'pending', 'edit.currentApproverId': req.user._id },
+        { 'cancel.status': 'pending', 'cancel.currentApproverId': req.user._id }
+      ];
+    }
     if (view === 'history') {
-      query.approvals = { $elemMatch: { approverId: req.user._id, status: { $in: ['approved', 'rejected'] } } };
+      query.$or = [
+        { approvals: { $elemMatch: { approverId: req.user._id, status: { $in: ['approved', 'rejected'] } } } },
+        { 'edit.approvals': { $elemMatch: { approverId: req.user._id, status: { $in: ['approved', 'rejected'] } } } },
+        { 'cancel.approvals': { $elemMatch: { approverId: req.user._id, status: { $in: ['approved', 'rejected'] } } } }
+      ];
     }
     if (view === 'team') {
       if (!canViewTeam(req.user)) return fail(res, 403, '没有团队考勤查看权限');
@@ -752,7 +1034,7 @@ exports.listRequests = async (req, res) => {
         query.applicantId = { $in: reportIds };
       }
     }
-    if (req.query.status && ['pending', 'approved', 'rejected', 'withdrawn'].includes(req.query.status) && view !== 'inbox') query.status = req.query.status;
+    if (req.query.status && ['pending', 'approved', 'rejected', 'withdrawn', 'cancelled'].includes(req.query.status) && view !== 'inbox') query.status = req.query.status;
     // 侧栏「我的申请」按类型分成请假/加班/出差三个入口，列表据此过滤；未传时返回全部类型。
     if (req.query.type && ALLOWED_TYPES.includes(req.query.type)) query.type = req.query.type;
     const [records, total] = await Promise.all([
@@ -775,7 +1057,15 @@ exports.listRequests = async (req, res) => {
  */
 exports.getApprovalCounts = async (req, res) => {
   try {
-    const base = { tenantId: req.tenantId, currentApproverId: req.user._id, status: 'pending' };
+    // 口径与 listRequests(view=inbox) 完全一致：原申请轮到我审 + 请假修改轮到我审
+    const base = {
+      tenantId: req.tenantId,
+      $or: [
+        { status: 'pending', currentApproverId: req.user._id },
+        { 'edit.status': 'pending', 'edit.currentApproverId': req.user._id },
+        { 'cancel.status': 'pending', 'cancel.currentApproverId': req.user._id }
+      ]
+    };
     const counts = await Promise.all(ALLOWED_TYPES.map(type => AttendanceRequest.countDocuments({ ...base, type })));
     const byType = Object.fromEntries(ALLOWED_TYPES.map((type, index) => [type, counts[index]]));
     return res.json({ ok: true, data: { ...byType, total: counts.reduce((sum, value) => sum + value, 0) } });
@@ -801,8 +1091,7 @@ exports.createRequest = async (req, res) => {
     let durationMinutes;
     let leaveAllocations = [];
     let occurredOn, appealType;
-    let generalManagerThresholdDays = 3;
-    let generalManagerThresholdMinutes = generalManagerThresholdDays * 24 * 60;
+    let hoursPerDay = 24;
 
     if (isAppeal) {
       // 申述针对「某一天的某一类考勤异常」，不校验整点与时长
@@ -825,96 +1114,36 @@ exports.createRequest = async (req, res) => {
         appealType
       });
       if (duplicated) return fail(res, 409, '这一天的同类考勤异常已在申请或已通过，无需重复提交');
-    } else {
-      startAt = parseDate(body.startAt);
-      endAt = parseDate(body.endAt);
-      if (!startAt || !endAt || endAt <= startAt) return fail(res, 400, '请填写有效的开始和结束时间');
-      if (startAt.getUTCMinutes() || endAt.getUTCMinutes() || startAt.getUTCSeconds() || startAt.getUTCMilliseconds() || endAt.getUTCSeconds() || endAt.getUTCMilliseconds()) {
-        return fail(res, 400, '申请时间必须精确到整点');
+    }
+
+    // 请假 / 加班 / 出差共用同一套时段与类型字段校验；申述没有时段，跳过
+    let timedFields = {};
+    if (!isAppeal) {
+      const parsed = parseTimedRequestFields(body.type, body, req.tenant);
+      if (!parsed.ok) return fail(res, parsed.status, parsed.error);
+      startAt = parsed.startAt;
+      endAt = parsed.endAt;
+      durationMinutes = parsed.durationMinutes;
+      leaveAllocations = parsed.leaveAllocations;
+      hoursPerDay = parsed.hoursPerDay;
+      timedFields = parsed.fields;
+      if (body.type === 'leave') {
+        leaveLockToken = await acquireLeaveSubmissionLock(req.tenantId, req.user._id);
+        const overlaps = await AttendanceRequest.exists({
+          tenantId: req.tenantId,
+          applicantId: req.user._id,
+          type: 'leave',
+          status: { $in: ['pending', 'approved'] },
+          startAt: { $lt: endAt },
+          endAt: { $gt: startAt }
+        });
+        if (overlaps) return fail(res, 409, '该时段已有待审批或已批准的请假申请');
       }
     }
 
-    if (body.type === 'leave') {
-      if (!ALLOWED_LEAVE_TYPES.includes(body.leaveType)) return fail(res, 400, '请假类型无效');
-      if (!isWorkdayAt(startAt.getTime(), req.tenant) || !isWorkdayAt(endAt.getTime(), req.tenant)) {
-        return fail(res, 400, '请假开始和结束日期必须为工作日');
-      }
-      const calculated = calculateLeaveMinutes(startAt, endAt, req.tenant);
-      durationMinutes = calculated.minutes;
-      leaveAllocations = calculated.allocations;
-      generalManagerThresholdMinutes = generalManagerThresholdDays * calculated.hoursPerDay * 60;
-      if (durationMinutes <= 0) return fail(res, 400, '所选时段没有工作时间');
-      leaveLockToken = await acquireLeaveSubmissionLock(req.tenantId, req.user._id);
-      const overlaps = await AttendanceRequest.exists({
-        tenantId: req.tenantId,
-        applicantId: req.user._id,
-        type: 'leave',
-        status: { $in: ['pending', 'approved'] },
-        startAt: { $lt: endAt },
-        endAt: { $gt: startAt }
-      });
-      if (overlaps) return fail(res, 409, '该时段已有待审批或已批准的请假申请');
-    } else if (!isAppeal) {
-      durationMinutes = Math.round((endAt - startAt) / 60000);
-      if (durationMinutes < 1 || durationMinutes > 366 * 24 * 60) return fail(res, 400, '申请时长无效或超过一年');
-    }
-
-    const applicantIsGeneralManager = hasAttendanceRole(req.user, 'general_manager');
-    const applicantIsManager = hasAttendanceRole(req.user, 'manager');
-    const longLeaveNeedsGeneralManager = body.type === 'leave' && durationMinutes > generalManagerThresholdMinutes;
-    const requiresGeneralManager = applicantIsGeneralManager || applicantIsManager || longLeaveNeedsGeneralManager;
-    let generalManager = null;
-    if (requiresGeneralManager) {
-      const generalManagers = await User.find({ tenantId: req.tenantId, status: { $ne: 'disabled' }, attendanceRoles: 'general_manager' })
-        .select('_id employeeNo managerId profile.name userid department title').limit(2);
-      if (generalManagers.length !== 1) {
-        // 设计约定：缺少审批人时禁止提交并提示补全配置，不自动通过（docs/plans/2026-09-23-attendance-payroll-design.md）。
-        const trigger = (applicantIsGeneralManager || applicantIsManager)
-          ? '经理和总经理的申请需要总经理终审'
-          : `请假超过 ${generalManagerThresholdDays} 个工作日需要总经理终审`;
-        const fix = generalManagers.length > 1
-          ? '但公司当前有多名总经理，请只保留 1 名'
-          : '但公司当前没有在职总经理，请在「考勤设置 → 员工资料」为 1 名在职员工勾选「总经理」考勤角色';
-        return fail(res, 409, `${trigger}，${fix}`);
-      }
-      generalManager = generalManagers[0];
-    }
-    const approvals = [];
-    if (applicantIsGeneralManager) {
-      const delegate = await getEmployeeUser(req.tenant?.settings?.attendanceGeneralManagerDelegateId, req.tenantId);
-      if (!delegate) return fail(res, 409, '请先由公司主账号配置总经理代理审批人');
-      if (String(delegate._id) === String(req.user._id)) return fail(res, 409, '代理审批人不能是申请人本人');
-      approvals.push({ approverId: delegate._id, role: 'general_manager_delegate', status: 'pending' });
-    } else if (applicantIsManager) {
-      if (String(generalManager._id) === String(req.user._id)) return fail(res, 409, '总经理本人请由代理审批人处理');
-      approvals.push({ approverId: generalManager._id, role: 'general_manager', status: 'pending' });
-    } else {
-      const manager = await getEmployeeUser(req.user.managerId, req.tenantId);
-      if (!manager || String(manager._id) === String(req.user._id)) return fail(res, 409, '请先配置有效的直属经理');
-      approvals.push({ approverId: manager._id, role: 'manager', status: 'pending' });
-      if (requiresGeneralManager && String(generalManager._id) !== String(manager._id)) {
-        approvals.push({ approverId: generalManager._id, role: 'general_manager', status: 'pending' });
-      }
-    }
-
-    let leaveType, compensation, location, contact, workContent;
-    if (body.type === 'leave') leaveType = body.leaveType;
-    if (body.type === 'overtime') {
-      if (!ALLOWED_COMPENSATION.includes(body.compensation)) return fail(res, 400, '加班补偿方式无效');
-      compensation = body.compensation;
-    }
-    if (body.type === 'fieldwork' || body.type === 'overtime') {
-      location = cleanText(body.location, 500, true);
-      if (!location) return fail(res, 400, body.type === 'fieldwork' ? '请填写出差地点' : '请填写加班地点');
-    }
-    if (body.type === 'fieldwork') {
-      contact = cleanText(body.contact, 500, true);
-      if (!contact) return fail(res, 400, '请填写出差对接对象');
-    }
-    if (body.type === 'fieldwork' || body.type === 'overtime') {
-      workContent = cleanText(body.workContent, 2000, true);
-      if (!workContent) return fail(res, 400, '请填写工作内容');
-    }
+    const chain = await resolveApprovalChain(req.user, req.tenantId, req.tenant, { type: body.type, durationMinutes, hoursPerDay });
+    if (!chain.ok) return fail(res, chain.status, chain.error);
+    const approvals = chain.approvals;
 
     const employee = sanitizeUser(req.user);
     const requestId = new mongoose.Types.ObjectId();
@@ -943,8 +1172,7 @@ exports.createRequest = async (req, res) => {
       applicantId: req.user._id,
       applicant: { employeeNo: employee.employeeNo, name: employee.name, department: employee.department, title: employee.title },
       type: body.type,
-      leaveType,
-      compensation,
+      ...timedFields,
       occurredOn,
       appealType,
       startAt,
@@ -952,9 +1180,6 @@ exports.createRequest = async (req, res) => {
       durationMinutes,
       leaveAllocations,
       reason,
-      location,
-      contact,
-      workContent,
       attachments: uploadedAttachments.map(({ extension, ...attachment }) => attachment),
       attachmentUrls: [...attachments, ...requestAttachmentUrls],
       approvals,
@@ -990,6 +1215,444 @@ exports.createRequest = async (req, res) => {
   }
 };
 
+/**
+ * 提交请假修改（本人）：新内容先存进 `edit`，**不立即生效**。
+ * 走一遍完整审批链后才写回主文档；驳回则原值原样保留。
+ * 未批准前台账、工资、列表口径都不受影响，因为那些查询只读主文档字段。
+ */
+/**
+ * 提交申请修改（本人）：请假 / 加班 / 出差都可以改，新内容先存进 `edit`，**不立即生效**。
+ * 走一遍完整审批链后才写回主文档；驳回则原值原样保留。
+ * 未批准前台账、工资、列表口径都不受影响，因为那些查询只读主文档字段。
+ */
+exports.updateRequest = async (req, res) => {
+  let leaveLockToken = null;
+  try {
+    if (!validObjectId(req.params.id)) return fail(res, 400, '申请编号无效');
+    const body = req.body || {};
+    const record = await AttendanceRequest.findOne({ _id: req.params.id, tenantId: req.tenantId, applicantId: req.user._id });
+    if (!record) return fail(res, 404, '申请不存在或无权修改');
+    if (!EDITABLE_TYPES.includes(record.type)) return fail(res, 400, '考勤申述不支持修改');
+    if (!['pending', 'approved'].includes(record.status)) return fail(res, 409, '只有审批中或已通过的申请可以修改');
+    if (hasPendingEdit(record)) return fail(res, 409, '这条申请已有修改待审批，请先撤销修改或等审批结果');
+    if (hasPendingCancel(record)) return fail(res, 409, '这条申请已有取消待审批，请先撤销取消或等审批结果');
+
+    const reason = cleanText(body.reason, 4000, true);
+    if (!reason) return fail(res, 400, '请填写事由');
+    const parsed = parseTimedRequestFields(record.type, body, req.tenant);
+    if (!parsed.ok) return fail(res, parsed.status, parsed.error);
+    const { startAt, endAt, durationMinutes, leaveAllocations, hoursPerDay, fields } = parsed;
+    // 改都没改就不用走一趟审批
+    const unchanged = startAt.getTime() === new Date(record.startAt).getTime()
+      && endAt.getTime() === new Date(record.endAt).getTime()
+      && reason === (record.reason || '')
+      && Object.entries(fields).every(([key, value]) => String(value ?? '') === String(record[key] ?? ''));
+    if (unchanged) return fail(res, 400, '修改内容和原申请一致，无需提交');
+
+    // 请假才有时段重叠的概念（同一天可以再请，只判时段相交）；加班/出差不拦
+    if (record.type === 'leave') {
+      leaveLockToken = await acquireLeaveSubmissionLock(req.tenantId, req.user._id);
+      const overlaps = await AttendanceRequest.exists({
+        tenantId: req.tenantId,
+        applicantId: req.user._id,
+        type: 'leave',
+        status: { $in: ['pending', 'approved'] },
+        _id: { $ne: record._id },
+        startAt: { $lt: endAt },
+        endAt: { $gt: startAt }
+      });
+      if (overlaps) return fail(res, 409, '该时段已有待审批或已批准的请假申请');
+    }
+
+    // 原时段与新时段都会进出当月台账，任意一个月已结账都不能改（需先重开）
+    const editMonths = new Set([
+      ...monthKeysForRequest(record),
+      ...monthKeysForRequest({ type: record.type, startAt, endAt, durationMinutes, leaveAllocations })
+    ]);
+    const closedMonth = await AttendanceMonthLedger.exists({ tenantId: req.tenantId, month: { $in: [...editMonths] }, status: 'closed' });
+    if (closedMonth) return fail(res, 409, '修改涉及已结账月份，请先由考勤管理员重新开启并登记原因');
+
+    const chain = await resolveApprovalChain(req.user, req.tenantId, req.tenant, { type: record.type, durationMinutes, hoursPerDay });
+    if (!chain.ok) return fail(res, chain.status, chain.error);
+
+    record.edit = {
+      status: 'pending',
+      ...fields,
+      startAt,
+      endAt,
+      durationMinutes,
+      leaveAllocations,
+      reason,
+      previous: {
+        leaveType: record.leaveType,
+        compensation: record.compensation,
+        startAt: record.startAt,
+        endAt: record.endAt,
+        durationMinutes: record.durationMinutes,
+        location: record.location,
+        contact: record.contact,
+        workContent: record.workContent,
+        reason: record.reason
+      },
+      approvals: chain.approvals,
+      currentApproverId: chain.approvals[0].approverId,
+      requestedAt: new Date()
+    };
+    record.updatedAt = new Date();
+    record.markModified('edit');
+    await record.save();
+
+    const firstApproverId = chain.approvals[0].approverId;
+    if (firstApproverId && String(firstApproverId) !== String(req.user._id)) {
+      const offset = tenantOffsetMinutes(req.tenant);
+      const typeLabel = ATTENDANCE_TYPE_LABELS[record.type] || '考勤';
+      await notifyAttendance(req.tenantId, firstApproverId, 'attendance_pending',
+        `${record.applicant?.name || '同事'}修改了${typeLabel}申请`,
+        `${leaveWindowText(record.edit.previous, offset)} → ${leaveWindowText(record.edit, offset)}`,
+        `/attendance/approvals?type=${record.type}`);
+    }
+    return res.json({ ok: true, data: await serializeRequestWithApprovers(record) });
+  } catch (error) {
+    console.error('attendance updateRequest failed:', error);
+    if (error?.statusCode === 409) return fail(res, 409, error.message);
+    if (error instanceof mongoose.Error.ValidationError || error instanceof mongoose.Error.CastError) return fail(res, 400, error.message || '申请内容无效');
+    if (/工作日历|工作时段配置|结束时间|不能超过一年/.test(error.message || '')) return fail(res, 400, error.message);
+    return fail(res, 500, '提交修改失败');
+  } finally {
+    if (leaveLockToken) {
+      try {
+        await releaseLeaveSubmissionLock(req.tenantId, req.user._id, leaveLockToken);
+      } catch (error) {
+        console.error('attendance release submission lock failed:', error);
+      }
+    }
+  }
+};
+
+/** 撤销还没人处理的修改：回到原申请，原申请状态与审批链都不动。 */
+exports.withdrawRequestEdit = async (req, res) => {
+  try {
+    if (!validObjectId(req.params.id)) return fail(res, 400, '申请编号无效');
+    const record = await AttendanceRequest.findOneAndUpdate({
+      _id: req.params.id,
+      tenantId: req.tenantId,
+      applicantId: req.user._id,
+      'edit.status': 'pending'
+    }, { $set: { edit: null, updatedAt: new Date() } }, { new: true });
+    if (!record) return fail(res, 404, '没有待审批的修改可撤销');
+    return res.json({ ok: true, data: await serializeRequestWithApprovers(record) });
+  } catch (error) {
+    console.error('attendance withdrawRequestEdit failed:', error);
+    return fail(res, 500, '撤销修改失败');
+  }
+};
+
+/**
+ * 审批请假修改。批准到末级才把新值写回主文档并置为已通过（原申请是审批中的也一样），
+ * 并重算整条审批链；驳回只结束这次修改，原申请与原值保持不变。
+ */
+exports.reviewRequestEdit = async (req, res) => {
+  const monthLocks = [];
+  try {
+    if (!validObjectId(req.params.id)) return fail(res, 400, '申请编号无效');
+    const decision = req.body?.decision;
+    if (!['approve', 'reject'].includes(decision)) return fail(res, 400, 'decision 仅支持 approve 或 reject');
+    const comment = cleanText(req.body?.comment || '', 2000, decision === 'reject');
+    if (comment === null) return fail(res, 400, decision === 'reject' ? '驳回时请填写意见' : '审批意见过长');
+
+    const record = await AttendanceRequest.findOne({ _id: req.params.id, tenantId: req.tenantId, 'edit.status': 'pending' });
+    if (!record) return fail(res, 404, '待审批的修改不存在');
+    if (String(record.applicantId) === String(req.user._id)) return fail(res, 403, '不能审批本人申请');
+    if (String(record.edit.currentApproverId) !== String(req.user._id)) return fail(res, 409, '当前不是你审批这次修改');
+    const index = record.edit.approvals.findIndex(step => String(step.approverId) === String(req.user._id) && step.status === 'pending');
+    if (index < 0) return fail(res, 409, '当前用户不是有效审批人');
+
+    const now = new Date();
+    const decisionFields = {
+      'edit.decidedAt': now,
+      'edit.decidedById': req.user._id,
+      'edit.decisionComment': comment,
+      updatedAt: now
+    };
+    const stepFields = {
+      [`edit.approvals.${index}.comment`]: comment,
+      [`edit.approvals.${index}.reviewedAt`]: now
+    };
+    const guard = {
+      _id: record._id,
+      tenantId: req.tenantId,
+      'edit.status': 'pending',
+      'edit.currentApproverId': req.user._id,
+      [`edit.approvals.${index}.status`]: 'pending'
+    };
+
+    if (decision === 'reject') {
+      const updated = await AttendanceRequest.findOneAndUpdate(guard, {
+        $set: {
+          ...stepFields,
+          ...decisionFields,
+          [`edit.approvals.${index}.status`]: 'rejected',
+          'edit.status': 'rejected',
+          'edit.currentApproverId': null
+        }
+      }, { new: true });
+      if (!updated) return fail(res, 409, '修改状态已变化，请刷新后再试');
+      await notifyEditOutcome(updated, { tenantId: req.tenantId, tenant: req.tenant, decision, comment, nextApproverId: null });
+      return res.json({ ok: true, data: await serializeRequestWithApprovers(updated) });
+    }
+
+    if (index + 1 < record.edit.approvals.length) {
+      const nextApproverId = record.edit.approvals[index + 1].approverId;
+      const updated = await AttendanceRequest.findOneAndUpdate(guard, {
+        $set: {
+          ...stepFields,
+          ...decisionFields,
+          [`edit.approvals.${index}.status`]: 'approved',
+          'edit.currentApproverId': nextApproverId
+        }
+      }, { new: true });
+      if (!updated) return fail(res, 409, '修改状态已变化，请刷新后再试');
+      await notifyEditOutcome(updated, { tenantId: req.tenantId, tenant: req.tenant, decision, comment, nextApproverId });
+      return res.json({ ok: true, data: await serializeRequestWithApprovers(updated), nextApproverId });
+    }
+
+    // 末级通过：先按「原时段 + 新时段」锁月份并确认都没结账，再把新值写回主文档
+    const editAsRequest = { ...(record.edit.toObject ? record.edit.toObject() : record.edit), type: 'leave' };
+    const monthKeys = new Set([
+      ...monthKeysForRequest(record),
+      ...monthKeysForRequest(editAsRequest)
+    ]);
+    for (const month of [...monthKeys].sort()) monthLocks.push(await ledgerCoordination.acquireMonthMutationLock(req.tenantId, month));
+    const closed = await AttendanceMonthLedger.exists({ tenantId: req.tenantId, month: { $in: [...monthKeys] }, status: 'closed' });
+    if (closed) return fail(res, 409, '修改涉及已结账月份，请先由考勤管理员重新开启并登记原因');
+    // 提交到批准之间可能又批了另一条同时段的请假，末级通过前再判一次，避免出现重叠的已批请假
+    if (record.type === 'leave') {
+      const overlaps = await AttendanceRequest.exists({
+        tenantId: req.tenantId,
+        applicantId: record.applicantId,
+        type: 'leave',
+        status: { $in: ['pending', 'approved'] },
+        _id: { $ne: record._id },
+        startAt: { $lt: record.edit.endAt },
+        endAt: { $gt: record.edit.startAt }
+      });
+      if (overlaps) return fail(res, 409, '修改后的时段与该员工另一条待审批或已批准的请假重叠，请驳回本次修改');
+    }
+
+    const appliedApprovals = record.edit.approvals.map((step, stepIndex) => ({
+      approverId: step.approverId,
+      role: step.role,
+      status: stepIndex === index ? 'approved' : step.status,
+      comment: stepIndex === index ? comment : (step.comment || ''),
+      reviewedAt: stepIndex === index ? now : step.reviewedAt
+    }));
+    const updated = await AttendanceRequest.findOneAndUpdate(guard, {
+      $set: {
+        ...decisionFields,
+        ...editApplyFields(record),
+        approvals: appliedApprovals,
+        status: 'approved',
+        currentApproverId: null,
+        'edit.status': 'approved',
+        'edit.currentApproverId': null,
+        'edit.approvals': appliedApprovals
+      }
+    }, { new: true });
+    if (!updated) return fail(res, 409, '修改状态已变化，请刷新后再试');
+    await notifyEditOutcome(updated, { tenantId: req.tenantId, tenant: req.tenant, decision, comment, nextApproverId: null });
+    return res.json({ ok: true, data: await serializeRequestWithApprovers(updated) });
+  } catch (error) {
+    console.error('attendance reviewRequestEdit failed:', error);
+    if (error?.status === 409) return fail(res, 409, error.message);
+    return fail(res, 500, '审批修改失败');
+  } finally {
+    for (const lock of monthLocks.reverse()) {
+      try { await ledgerCoordination.releaseMonthMutationLock(req.tenantId, lock); }
+      catch (error) { console.error('attendance release month mutation lock failed:', error); }
+    }
+  }
+};
+
+/**
+ * 申请取消（本人）：只有**已通过**的申请能取消，审批中的请用「撤回」。
+ * 提交后先挂起一条取消审批，申请仍是「已通过」；批准到末级才置为「已取消」并从台账口径里退出。
+ */
+exports.cancelRequest = async (req, res) => {
+  try {
+    if (!validObjectId(req.params.id)) return fail(res, 400, '申请编号无效');
+    const reason = cleanText((req.body || {}).reason, 500, true);
+    if (!reason) return fail(res, 400, '请填写取消原因');
+    const record = await AttendanceRequest.findOne({ _id: req.params.id, tenantId: req.tenantId, applicantId: req.user._id });
+    if (!record) return fail(res, 404, '申请不存在或无权取消');
+    if (record.status === 'pending') return fail(res, 409, '审批中的申请请用「撤回」');
+    if (record.status !== 'approved') return fail(res, 409, '只有已通过的申请可以取消');
+    if (hasPendingEdit(record)) return fail(res, 409, '这条申请有修改待审批，请先撤销修改或等审批结果');
+    if (hasPendingCancel(record)) return fail(res, 409, '这条申请已有取消待审批');
+
+    // 取消会让申请从台账口径里退出，涉及已结账月份要先重开
+    const monthKeys = monthKeysForRequest(record);
+    const closed = await AttendanceMonthLedger.exists({ tenantId: req.tenantId, month: { $in: [...monthKeys] }, status: 'closed' });
+    if (closed) return fail(res, 409, '申请涉及已结账月份，请先由考勤管理员重新开启并登记原因');
+
+    let hoursPerDay = 8;
+    try { hoursPerDay = getAttendancePolicy(req.tenant).hoursPerDay; } catch { /* 工作时段配置异常时按 8 小时折算 */ }
+    const chain = await resolveApprovalChain(req.user, req.tenantId, req.tenant, { type: record.type, durationMinutes: record.durationMinutes, hoursPerDay });
+    if (!chain.ok) return fail(res, chain.status, chain.error);
+
+    record.cancel = {
+      status: 'pending',
+      reason,
+      approvals: chain.approvals,
+      currentApproverId: chain.approvals[0].approverId,
+      requestedAt: new Date()
+    };
+    record.updatedAt = new Date();
+    record.markModified('cancel');
+    await record.save();
+
+    const firstApproverId = chain.approvals[0].approverId;
+    if (firstApproverId && String(firstApproverId) !== String(req.user._id)) {
+      const typeLabel = ATTENDANCE_TYPE_LABELS[record.type] || '考勤';
+      await notifyAttendance(req.tenantId, firstApproverId, 'attendance_pending',
+        `${record.applicant?.name || '同事'}申请取消已通过的${typeLabel}`,
+        `${requestSummary(record, tenantOffsetMinutes(req.tenant))}｜取消原因：${reason.slice(0, 60)}`,
+        `/attendance/approvals?type=${record.type}`);
+    }
+    return res.json({ ok: true, data: await serializeRequestWithApprovers(record) });
+  } catch (error) {
+    console.error('attendance cancelRequest failed:', error);
+    if (error instanceof mongoose.Error.ValidationError || error instanceof mongoose.Error.CastError) return fail(res, 400, error.message || '取消内容无效');
+    return fail(res, 500, '提交取消失败');
+  }
+};
+
+/** 撤销还没审完的取消：申请恢复为「已通过」的正常状态，不上报审批。 */
+exports.withdrawRequestCancel = async (req, res) => {
+  try {
+    if (!validObjectId(req.params.id)) return fail(res, 400, '申请编号无效');
+    const record = await AttendanceRequest.findOneAndUpdate({
+      _id: req.params.id,
+      tenantId: req.tenantId,
+      applicantId: req.user._id,
+      'cancel.status': 'pending'
+    }, { $set: { cancel: null, updatedAt: new Date() } }, { new: true });
+    if (!record) return fail(res, 404, '没有待审批的取消可撤销');
+    return res.json({ ok: true, data: await serializeRequestWithApprovers(record) });
+  } catch (error) {
+    console.error('attendance withdrawRequestCancel failed:', error);
+    return fail(res, 500, '撤销取消失败');
+  }
+};
+
+/**
+ * 审批取消：上级逐级审批，末级通过才把申请置为「已取消」；驳回则申请保持已通过。
+ * 批准前申请一直是「已通过」，所以台账 / 工资在审批期间不会提前变化。
+ */
+exports.reviewRequestCancel = async (req, res) => {
+  const monthLocks = [];
+  try {
+    if (!validObjectId(req.params.id)) return fail(res, 400, '申请编号无效');
+    const decision = req.body?.decision;
+    if (!['approve', 'reject'].includes(decision)) return fail(res, 400, 'decision 仅支持 approve 或 reject');
+    const comment = cleanText(req.body?.comment || '', 2000, decision === 'reject');
+    if (comment === null) return fail(res, 400, decision === 'reject' ? '驳回时请填写意见' : '审批意见过长');
+
+    const record = await AttendanceRequest.findOne({ _id: req.params.id, tenantId: req.tenantId, status: 'approved', 'cancel.status': 'pending' });
+    if (!record) return fail(res, 404, '待审批的取消申请不存在');
+    if (String(record.applicantId) === String(req.user._id)) return fail(res, 403, '不能审批本人申请');
+    if (String(record.cancel.currentApproverId) !== String(req.user._id)) return fail(res, 409, '当前不是你审批这次取消');
+    const index = record.cancel.approvals.findIndex(step => String(step.approverId) === String(req.user._id) && step.status === 'pending');
+    if (index < 0) return fail(res, 409, '当前用户不是有效审批人');
+
+    const now = new Date();
+    const decisionFields = {
+      'cancel.decidedAt': now,
+      'cancel.decidedById': req.user._id,
+      'cancel.decisionComment': comment,
+      updatedAt: now
+    };
+    const stepFields = {
+      [`cancel.approvals.${index}.comment`]: comment,
+      [`cancel.approvals.${index}.reviewedAt`]: now
+    };
+    const guard = {
+      _id: record._id,
+      tenantId: req.tenantId,
+      status: 'approved',
+      'cancel.status': 'pending',
+      'cancel.currentApproverId': req.user._id,
+      [`cancel.approvals.${index}.status`]: 'pending'
+    };
+
+    if (decision === 'reject') {
+      const updated = await AttendanceRequest.findOneAndUpdate(guard, {
+        $set: {
+          ...stepFields,
+          ...decisionFields,
+          [`cancel.approvals.${index}.status`]: 'rejected',
+          'cancel.status': 'rejected',
+          'cancel.currentApproverId': null
+        }
+      }, { new: true });
+      if (!updated) return fail(res, 409, '取消状态已变化，请刷新后再试');
+      await notifyCancelOutcome(updated, { tenantId: req.tenantId, tenant: req.tenant, decision, comment, nextApproverId: null });
+      return res.json({ ok: true, data: await serializeRequestWithApprovers(updated) });
+    }
+
+    if (index + 1 < record.cancel.approvals.length) {
+      const nextApproverId = record.cancel.approvals[index + 1].approverId;
+      const updated = await AttendanceRequest.findOneAndUpdate(guard, {
+        $set: {
+          ...stepFields,
+          ...decisionFields,
+          [`cancel.approvals.${index}.status`]: 'approved',
+          'cancel.currentApproverId': nextApproverId
+        }
+      }, { new: true });
+      if (!updated) return fail(res, 409, '取消状态已变化，请刷新后再试');
+      await notifyCancelOutcome(updated, { tenantId: req.tenantId, tenant: req.tenant, decision, comment, nextApproverId });
+      return res.json({ ok: true, data: await serializeRequestWithApprovers(updated), nextApproverId });
+    }
+
+    // 末级通过：锁月份确认没结账，再把申请整体置为已取消
+    const monthKeys = monthKeysForRequest(record);
+    for (const month of [...monthKeys].sort()) monthLocks.push(await ledgerCoordination.acquireMonthMutationLock(req.tenantId, month));
+    const closed = await AttendanceMonthLedger.exists({ tenantId: req.tenantId, month: { $in: [...monthKeys] }, status: 'closed' });
+    if (closed) return fail(res, 409, '申请涉及已结账月份，请先由考勤管理员重新开启并登记原因');
+
+    const appliedApprovals = record.cancel.approvals.map((step, stepIndex) => ({
+      approverId: step.approverId,
+      role: step.role,
+      status: stepIndex === index ? 'approved' : step.status,
+      comment: stepIndex === index ? comment : (step.comment || ''),
+      reviewedAt: stepIndex === index ? now : step.reviewedAt
+    }));
+    const updated = await AttendanceRequest.findOneAndUpdate(guard, {
+      $set: {
+        ...decisionFields,
+        status: 'cancelled',
+        currentApproverId: null,
+        cancelledAt: now,
+        'cancel.status': 'approved',
+        'cancel.currentApproverId': null,
+        'cancel.approvals': appliedApprovals
+      }
+    }, { new: true });
+    if (!updated) return fail(res, 409, '取消状态已变化，请刷新后再试');
+    await notifyCancelOutcome(updated, { tenantId: req.tenantId, tenant: req.tenant, decision, comment, nextApproverId: null });
+    return res.json({ ok: true, data: await serializeRequestWithApprovers(updated) });
+  } catch (error) {
+    console.error('attendance reviewRequestCancel failed:', error);
+    if (error?.status === 409) return fail(res, 409, error.message);
+    return fail(res, 500, '审批取消失败');
+  } finally {
+    for (const lock of monthLocks.reverse()) {
+      try { await ledgerCoordination.releaseMonthMutationLock(req.tenantId, lock); }
+      catch (error) { console.error('attendance release month mutation lock failed:', error); }
+    }
+  }
+};
+
 exports.getRequestAttachment = async (req, res) => {
   try {
     const { id, attachmentId } = req.params;
@@ -1004,7 +1667,10 @@ exports.getRequestAttachment = async (req, res) => {
       || isFullPrivilegeUser(req.user)
       || hasAttendanceRole(req.user, 'attendance_admin')
       || hasAttendanceRole(req.user, 'general_manager')
-      || (record.approvals || []).some(approval => String(approval.approverId) === userId);
+      || (record.approvals || []).some(approval => String(approval.approverId) === userId)
+      // 修改 / 取消各算一条审批链，它们的审批人同样要能看附件
+      || (record.edit?.approvals || []).some(approval => String(approval.approverId) === userId)
+      || (record.cancel?.approvals || []).some(approval => String(approval.approverId) === userId);
     if (!isAllowed) return fail(res, 403, '无权读取该附件');
 
     const extension = ATTACHMENT_EXTENSIONS[attachment.mimeType];
@@ -1029,7 +1695,8 @@ exports.withdrawRequest = async (req, res) => {
       applicantId: req.user._id,
       status: 'pending'
     }, {
-      $set: { status: 'withdrawn', currentApproverId: null, withdrawnAt: new Date(), updatedAt: new Date() }
+      // 撤回整单时一并丢掉还没人处理的修改：申请已经不存在，修改没有意义
+      $set: { status: 'withdrawn', currentApproverId: null, withdrawnAt: new Date(), updatedAt: new Date(), edit: null }
     }, { new: true });
     if (!record) return fail(res, 404, '申请不存在、无权撤回或已处理');
     return res.json({ ok: true, data: await serializeRequestWithApprovers(record) });
@@ -1060,31 +1727,12 @@ exports.reviewRequest = async (req, res) => {
       return fail(res, 404, '待审批申请不存在');
     }
     if (String(record.applicantId) === String(req.user._id)) return fail(res, 403, '不能审批本人申请');
+    // 有修改待审批时原申请先冻结：同一张单不能同时存在两条审批链，等修改批完再决定原申请
+    if (hasPendingEdit(record)) return fail(res, 409, '该申请有修改待审批，请先处理修改');
     const currentIndex = record.approvals.findIndex(step => String(step.approverId) === String(req.user._id) && step.status === 'pending');
     if (currentIndex < 0) return fail(res, 409, '当前用户不是有效审批人');
     if (decision === 'approve') {
-      const monthKeys = new Set();
-      // 申述按「发生日期」所在月份核减台账次数，已结账的月份一样要先重新开启，避免批了却没生效
-      if (record.type === 'appeal') {
-        if (/^\d{4}-\d{2}-\d{2}$/.test(record.occurredOn || '')) monthKeys.add(record.occurredOn.slice(0, 7));
-      } else {
-        const allocations = record.leaveAllocations;
-        const validAllocations = record.type === 'leave' && Array.isArray(allocations) && allocations.length > 0 &&
-          allocations.every(item => /^\d{4}-\d{2}-\d{2}$/.test(item.date || '') && Number.isInteger(item.minutes) && item.minutes >= 0) &&
-          allocations.reduce((total, item) => total + item.minutes, 0) === record.durationMinutes;
-        if (validAllocations) {
-          for (const allocation of allocations) if (allocation.minutes > 0) monthKeys.add(allocation.date.slice(0, 7));
-        } else {
-          const first = new Date(record.startAt.getTime() + 8 * 60 * 60 * 1000);
-          const last = new Date(record.endAt.getTime() - 1 + 8 * 60 * 60 * 1000);
-          let cursor = new Date(Date.UTC(first.getUTCFullYear(), first.getUTCMonth(), 1));
-          const end = new Date(Date.UTC(last.getUTCFullYear(), last.getUTCMonth(), 1));
-          while (cursor <= end) {
-            monthKeys.add(`${cursor.getUTCFullYear()}-${String(cursor.getUTCMonth() + 1).padStart(2, '0')}`);
-            cursor = new Date(Date.UTC(cursor.getUTCFullYear(), cursor.getUTCMonth() + 1, 1));
-          }
-        }
-      }
+      const monthKeys = monthKeysForRequest(record);
       for (const month of [...monthKeys].sort()) monthLocks.push(await ledgerCoordination.acquireMonthMutationLock(req.tenantId, month));
       const closed = await AttendanceMonthLedger.exists({ tenantId: req.tenantId, month: { $in: [...monthKeys] }, status: 'closed' });
       if (closed) return fail(res, 409, '申请涉及已结账月份，请先由考勤管理员重新开启并登记原因');

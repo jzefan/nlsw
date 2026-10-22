@@ -41,7 +41,9 @@ import {
   getInvoiceDetail,
   getInvoiceList,
   getInvoices,
-  updateInvoiceReportTitle,
+  searchDestinations,
+  searchWarehouses,
+  updateInvoiceShipmentInfo,
   type Invoice,
 } from '@/services/api/invoice.api'
 import { getCompanies, getVehicles } from '@/services/api/data-dict.api'
@@ -75,13 +77,21 @@ const isOperatorOnly = computed(() =>
 
 // State
 const loading = ref(false)
-const savingReportTitle = ref(false)
-const showReportTitleDialog = ref(false)
+const savingShipmentInfo = ref(false)
+const showShipmentInfoDialog = ref(false)
 const searchKeyword = ref('')
 const selectedWaybillNo = ref('')
 const myWaybills = ref(false)
 const invoiceDetail = ref<any>(null)
-const reportTitleDraft = ref('')
+// 「修改运单信息」弹窗草稿；仅改本运单，不改数据字典
+const shipmentInfoDraft = ref({
+  report_title: '',
+  ship_from: '',
+  ship_to: '',
+  ship_to_phone: '',
+  ship_to_contact: '',
+  ship_phone: '',
+})
 const reportTitleOptions = ref<string[]>([])
 
 // Advanced Search State
@@ -280,21 +290,18 @@ async function loadInvoice() {
     const result = await getInvoiceDetail(selectedWaybillNo.value)
     if (result.ok && result.data) {
       invoiceDetail.value = result.data
-      reportTitleDraft.value = result.data.report_title || companyName.value
       await loadReportTitleOptions(result.data)
       toast.success('运单加载成功')
     }
     else {
       toast.error(result.message || '加载运单失败')
       invoiceDetail.value = null
-      reportTitleDraft.value = ''
       reportTitleOptions.value = []
     }
   }
   catch (error: any) {
     toast.error(error.message || '加载运单失败')
     invoiceDetail.value = null
-    reportTitleDraft.value = ''
     reportTitleOptions.value = []
   }
   finally {
@@ -309,7 +316,6 @@ watch(selectedWaybillNo, (newVal) => {
   }
   else {
     invoiceDetail.value = null
-    reportTitleDraft.value = ''
     reportTitleOptions.value = []
   }
 })
@@ -318,7 +324,6 @@ watch(myWaybills, () => {
   // Clear selection when filter changes to force re-search with new filter
   selectedWaybillNo.value = ''
   invoiceDetail.value = null
-  reportTitleDraft.value = ''
   reportTitleOptions.value = []
 })
 
@@ -386,19 +391,39 @@ async function loadReportTitleOptions(detail: any) {
   }
 }
 
-async function handleSaveReportTitle() {
+async function handleSaveShipmentInfo() {
   if (!invoiceDetail.value?.waybill_no) {
     return
   }
 
-  savingReportTitle.value = true
+  const draft = shipmentInfoDraft.value
+  if (!draft.ship_from.trim() || !draft.ship_to.trim()) {
+    toast.error('始发地和目的地不能为空')
+    return
+  }
+
+  savingShipmentInfo.value = true
   try {
-    const result = await updateInvoiceReportTitle(invoiceDetail.value.waybill_no, reportTitleDraft.value)
+    const result = await updateInvoiceShipmentInfo(invoiceDetail.value.waybill_no, {
+      report_title: draft.report_title,
+      ship_from: draft.ship_from,
+      ship_to: draft.ship_to,
+      ship_to_phone: draft.ship_to_phone,
+      ship_to_contact: draft.ship_to_contact,
+      ship_phone: draft.ship_phone,
+    })
     if (result.ok) {
-      invoiceDetail.value.report_title = result.data?.report_title || ''
-      reportTitleDraft.value = invoiceDetail.value.report_title || companyName.value
-      showReportTitleDialog.value = false
-      toast.success('运单报告抬头已保存')
+      const data = result.data
+      if (data) {
+        invoiceDetail.value.report_title = data.report_title || ''
+        invoiceDetail.value.ship_from = data.ship_from || ''
+        invoiceDetail.value.ship_to = data.ship_to || ''
+        invoiceDetail.value.ship_to_phone = data.ship_to_phone || ''
+        invoiceDetail.value.ship_to_contact = data.ship_to_contact || ''
+        invoiceDetail.value.ship_phone = data.ship_phone || ''
+      }
+      showShipmentInfoDialog.value = false
+      toast.success('运单信息已保存')
     }
     else {
       toast.error(result.message || '保存失败')
@@ -408,13 +433,24 @@ async function handleSaveReportTitle() {
     toast.error(error.message || '保存失败')
   }
   finally {
-    savingReportTitle.value = false
+    savingShipmentInfo.value = false
   }
 }
 
-function openReportTitleDialog() {
-  reportTitleDraft.value = invoiceDetail.value?.report_title || companyName.value
-  showReportTitleDialog.value = true
+function openShipmentInfoDialog() {
+  const inv = invoiceDetail.value
+  if (!inv) {
+    return
+  }
+  shipmentInfoDraft.value = {
+    report_title: inv.report_title || companyName.value,
+    ship_from: inv.ship_from || '',
+    ship_to: inv.ship_to || '',
+    ship_to_phone: inv.ship_to_phone || '',
+    ship_to_contact: inv.ship_to_contact || '',
+    ship_phone: inv.ship_phone || '',
+  }
+  showShipmentInfoDialog.value = true
 }
 
 
@@ -1037,30 +1073,34 @@ const calculateTotals = computed(() => {
   <BasicPage title="运单报表" description="查询、打印和导出运单发货明细">
     <!-- Tool Bar -->
     <div class="flex flex-col md:flex-row items-start md:items-center justify-between gap-4 mb-6 p-4 border rounded-lg bg-muted/30">
-      <div class="flex flex-col md:flex-row items-center gap-4 w-full md:w-auto">
-        <div class="flex items-center gap-2 w-full md:w-[600px]">
+      <div class="flex flex-col md:flex-row items-center gap-4 w-full md:w-auto md:min-w-0">
+        <div class="flex items-center gap-2 w-full md:w-[600px] md:min-w-0">
           <Label class="whitespace-nowrap">运单号</Label>
           <SearchableCombobox
             :key="String(myWaybills)"
             v-model="selectedWaybillNo"
             :search-fn="searchInvoices"
             placeholder="搜索运单号、车船号或开单名称..."
-            class="flex-1"
+            class="flex-1 min-w-0"
           />
         </div>
 
-        <div v-if="!isOperatorOnly" class="flex items-center gap-2">
+        <div v-if="!isOperatorOnly" class="flex items-center gap-2 shrink-0">
           <input
             id="my-waybills"
             type="checkbox"
             v-model="myWaybills"
             class="h-4 w-4 rounded border-gray-300 text-primary focus:ring-primary cursor-pointer"
           />
-          <Label for="my-waybills" class="cursor-pointer">本用户的运单</Label>
+          <Label for="my-waybills" class="cursor-pointer whitespace-nowrap">本用户的运单</Label>
         </div>
       </div>
 
-      <div class="flex items-center gap-2">
+      <div class="flex items-center gap-2 shrink-0">
+        <Button variant="outline" :disabled="!invoiceDetail" @click="openShipmentInfoDialog">
+          <Pencil class="w-4 h-4 mr-2" />
+          修改
+        </Button>
         <Button variant="outline" :disabled="!invoiceDetail" @click="handlePrint">
           <Printer class="w-4 h-4 mr-2" />
           打印
@@ -1086,7 +1126,7 @@ const calculateTotals = computed(() => {
             variant="ghost"
             size="icon"
             class="h-7 w-7 print:hidden"
-            @click="openReportTitleDialog"
+            @click="openShipmentInfoDialog"
           >
             <Pencil class="h-3.5 w-3.5" />
           </Button>
@@ -1248,20 +1288,20 @@ const calculateTotals = computed(() => {
       <p>请选择运单号以查看报表</p>
     </div>
 
-    <Dialog v-model:open="showReportTitleDialog">
-      <DialogContent class="sm:max-w-[520px]">
+    <Dialog v-model:open="showShipmentInfoDialog">
+      <DialogContent class="sm:max-w-[560px]">
         <DialogHeader>
-          <DialogTitle>修改运单报告抬头</DialogTitle>
+          <DialogTitle>修改运单信息</DialogTitle>
           <DialogDescription>
-            可以从该开单名称对应的发货单位里直接选择，也可以手动输入。
+            仅修改本运单，不影响数据字典。
           </DialogDescription>
         </DialogHeader>
         <div class="space-y-4 py-2">
           <div>
             <Label class="mb-2 block">发货单位候选</Label>
             <Select
-              :model-value="reportTitleOptions.includes(reportTitleDraft) ? reportTitleDraft : undefined"
-              @update:model-value="(value) => { if (value) reportTitleDraft = value }"
+              :model-value="reportTitleOptions.includes(shipmentInfoDraft.report_title) ? shipmentInfoDraft.report_title : undefined"
+              @update:model-value="(value) => { if (value) shipmentInfoDraft.report_title = value }"
             >
               <SelectTrigger class="w-full">
                 <SelectValue placeholder="从发货单位列表选择" />
@@ -1272,15 +1312,45 @@ const calculateTotals = computed(() => {
             </Select>
           </div>
           <div>
-            <Label class="mb-2 block">运单报告抬头</Label>
-            <Input v-model="reportTitleDraft" placeholder="默认使用物流公司抬头，也支持手动输入" />
+            <Label class="mb-2 block">发货单名称</Label>
+            <Input v-model="shipmentInfoDraft.report_title" placeholder="默认使用物流公司抬头，也支持手动输入" />
+          </div>
+          <div class="grid grid-cols-2 gap-4">
+            <div>
+              <Label class="mb-2 block">始发地</Label>
+              <SearchableCombobox
+                v-model="shipmentInfoDraft.ship_from"
+                :search-fn="searchWarehouses"
+                placeholder="选择始发地"
+              />
+            </div>
+            <div>
+              <Label class="mb-2 block">目的地</Label>
+              <SearchableCombobox
+                v-model="shipmentInfoDraft.ship_to"
+                :search-fn="searchDestinations"
+                placeholder="选择目的地"
+              />
+            </div>
+            <div>
+              <Label class="mb-2 block">发货单位电话</Label>
+              <Input v-model="shipmentInfoDraft.ship_phone" placeholder="选填" />
+            </div>
+            <div>
+              <Label class="mb-2 block">目的地电话</Label>
+              <Input v-model="shipmentInfoDraft.ship_to_phone" placeholder="选填" />
+            </div>
+            <div>
+              <Label class="mb-2 block">目的地联系人</Label>
+              <Input v-model="shipmentInfoDraft.ship_to_contact" placeholder="选填" />
+            </div>
           </div>
         </div>
         <DialogFooter>
-          <Button variant="outline" @click="showReportTitleDialog = false">
+          <Button variant="outline" @click="showShipmentInfoDialog = false">
             取消
           </Button>
-          <Button :disabled="savingReportTitle" @click="handleSaveReportTitle">
+          <Button :disabled="savingShipmentInfo" @click="handleSaveShipmentInfo">
             保存
           </Button>
         </DialogFooter>

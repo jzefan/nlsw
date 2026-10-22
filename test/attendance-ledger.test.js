@@ -8,6 +8,9 @@ const AttendanceRequest = require('../models/AttendanceRequest');
 const AttendanceMonthLedger = require('../models/AttendanceMonthLedger');
 const AttendanceLedgerAudit = require('../models/AttendanceLedgerAudit');
 const ledgerApi = require('../controllers/api/attendance-ledger');
+const secrets = require('../config/secrets');
+// 既有用例覆盖的是「确认状态」启用后的行为；开关默认关闭，这里先打开，专门的关闭用例里再临时关掉。
+secrets.ledgerConfirmation = true;
 const attendanceApi = require('../controllers/api/attendance');
 const { calculateLeaveMinutes } = require('../utils/attendance-permissions');
 
@@ -722,4 +725,470 @@ test('approved appeals offset the violation counts before the suggestion is comp
   assert.match(rows[0].suggestedActualNote, /已批申述核减：迟到（10分钟以内） ×2、无打卡记录 ×1/);
   assert.doesNotMatch(rows[0].suggestedActualNote, /旷工/);
   assert.equal(rows[0].actualMinutes, null, '核减只改读时的建议值，实到仍然留空等人工确认');
+});
+
+test('按人统计的月度口径：实到未知不当 0，迟到早退扣除已批申述，旷工按建议值与实到的差额', () => {
+  const { buildPersonMonthStats, summarizePersonMonths } = ledgerApi._test;
+  const row = {
+    expectedMinutes: 10560,
+    actualMinutes: 9600,
+    confirmationState: 'confirmed',
+    suggestedActualMinutes: 10080,
+    leaveMinutesByType: { personal: 480, sick: 0 },
+    overtimeApprovedMinutes: 600,
+    lateTotal: 3,
+    earlyLeave: 2,
+    importedAt: new Date('2026-10-01T00:00:00Z'),
+    appealApprovedCounts: { lateWithin10: 1, lateOver10: 0, earlyLeave: 0, noClockRecord: 0 },
+  };
+  const stats = buildPersonMonthStats({ row, fieldworkDays: 2, outingMinutes: 180 });
+  assert.equal(stats.expectedMinutes, 10560);
+  assert.equal(stats.actualMinutes, 9600);
+  assert.equal(stats.lateCount, 2, '3 次迟到 − 1 次已批申述');
+  assert.equal(stats.earlyLeaveCount, 2);
+  assert.equal(stats.absenceMinutes, 480, '建议值 10080 − 实到 9600');
+  assert.equal(stats.overtimeMinutes, 600);
+  assert.equal(stats.fieldworkDays, 2);
+  assert.equal(stats.outingMinutes, 180);
+  assert.equal(stats.leaveMinutes, 480);
+  assert.equal(stats.workRatio, 90.9, '9600 / 10560');
+
+  // 还没确认：实际出勤取系统建议值（当前最新值），次数没导入就按 0
+  const pending = buildPersonMonthStats({
+    row: { expectedMinutes: 10560, actualMinutes: null, confirmationState: 'pending', suggestedActualMinutes: 10080, leaveMinutesByType: {}, overtimeApprovedMinutes: 0 },
+    fieldworkDays: 0,
+    outingMinutes: 0,
+  });
+  assert.equal(pending.actualMinutes, 10080, '未确认时用建议值');
+  assert.equal(pending.absenceMinutes, 0);
+  assert.equal(pending.workRatio, 95.5);
+  assert.equal(pending.lateCount, 0, '没导入过迟到按 0（当前最新值）');
+
+  // 连建议值都算不出来（例如请假无法按天分摊）才给空
+  const unknown = buildPersonMonthStats({
+    row: { expectedMinutes: 10560, actualMinutes: null, confirmationState: 'pending', leaveMinutesByType: {}, overtimeApprovedMinutes: 0 },
+    fieldworkDays: 0,
+    outingMinutes: 0,
+  });
+  assert.equal(unknown.actualMinutes, null);
+  assert.equal(unknown.workRatio, null);
+
+  // 请假无法按天分摊时不给旷工（与工资统计口径一致）
+  const unreconciled = buildPersonMonthStats({
+    row: { expectedMinutes: 10560, actualMinutes: 9600, confirmationState: 'confirmed', suggestedActualMinutes: 10080, requiresLeaveReconciliation: true, leaveMinutesByType: {} },
+    fieldworkDays: 0,
+    outingMinutes: 0,
+  });
+  assert.equal(unreconciled.absenceMinutes, null);
+
+  // 年统计：各月合计（未确认的月份按建议值算）；只有连建议值都算不出来的月份才让整年实到未知
+  const summary = summarizePersonMonths([
+    { ...stats, month: '2026-09' },
+    { ...pending, month: '2026-10' },
+  ]);
+  assert.equal(summary.expectedMinutes, 21120);
+  assert.equal(summary.actualMinutes, 19680);
+  assert.equal(summary.workRatio, 93.2);
+  assert.equal(summary.absenceMinutes, 480);
+  assert.equal(summary.lateCount, 2);
+  assert.equal(summary.overtimeMinutes, 600);
+  assert.equal(summary.outingMinutes, 180);
+
+  const withUnknownMonth = summarizePersonMonths([
+    { ...stats, month: '2026-09' },
+    { ...unknown, month: '2026-10' },
+  ]);
+  assert.equal(withUnknownMonth.actualMinutes, null);
+  assert.equal(withUnknownMonth.workRatio, null);
+
+  const allKnown = summarizePersonMonths([{ ...stats, month: '2026-09' }, { ...stats, month: '2026-10' }]);
+  assert.equal(allKnown.actualMinutes, 19200);
+  assert.equal(allKnown.workRatio, 90.9);
+  assert.equal(allKnown.fieldworkDays, 4);
+});
+
+test('按人统计接口：月统计按人给数，年统计带逐月明细', async t => {
+  const tenantId = id();
+  const first = user(tenantId, { profile: { name: '甲' }, department: '操作部' });
+  const second = user(tenantId, { profile: { name: '乙' }, department: '操作部' });
+  const ledger = ledgerDoc({
+    tenantId,
+    month: '2026-10',
+    rows: [
+      { employeeId: first._id, expectedMinutes: 10560, actualMinutes: 9600, confirmationState: 'confirmed', actualMinutesSource: 'manual', note: '', lateTotal: 2, earlyLeave: 1, importedAt: new Date('2026-10-01T00:00:00Z'), version: 1 },
+      { employeeId: second._id, expectedMinutes: 10560, actualMinutes: null, confirmationState: 'pending', note: '', version: 1 },
+    ],
+  });
+  const fieldwork = {
+    type: 'fieldwork',
+    status: 'approved',
+    applicantId: first._id,
+    startAt: new Date('2026-10-10T08:00:00+08:00'),
+    endAt: new Date('2026-10-11T18:00:00+08:00'),
+    durationMinutes: 0,
+    compensation: 'none',
+  };
+  const outing = {
+    type: 'outing',
+    status: 'approved',
+    applicantId: first._id,
+    startAt: new Date('2026-10-15T09:00:00+08:00'),
+    endAt: new Date('2026-10-15T12:00:00+08:00'),
+    durationMinutes: 180,
+  };
+  t.mock.method(AttendanceMonthLedger, 'findOne', () => query(ledger));
+  t.mock.method(User, 'find', () => query([first, second]));
+  t.mock.method(Tenant, 'findById', () => query(calendarTenant));
+  t.mock.method(AttendanceRequest, 'find', () => query([fieldwork, outing]));
+  const req = { tenantId, tenant: calendarTenant, user: { _id: id(), tenantId, status: 'active', role: 'owner' } };
+
+  const monthly = response();
+  await ledgerApi.getPersonStatistics({ ...req, query: { period: 'month', value: '2026-10', scope: 'company' } }, monthly);
+  assert.equal(monthly.statusCode, 200);
+  const people = monthly.body.data.people;
+  assert.equal(people.length, 2);
+  const firstPerson = people.find(person => String(person.employeeId) === String(first._id));
+  const secondPerson = people.find(person => String(person.employeeId) === String(second._id));
+  assert.equal(firstPerson.name, '甲');
+  assert.equal(firstPerson.department, '操作部');
+  assert.equal(firstPerson.actualMinutes, 9600);
+  assert.equal(firstPerson.lateCount, 2);
+  assert.equal(firstPerson.earlyLeaveCount, 1);
+  assert.equal(firstPerson.fieldworkDays, 2, '10/10–10/11 两天出差');
+  assert.equal(firstPerson.outingMinutes, 180, '10/15 上午外勤 3 小时');
+  assert.equal(firstPerson.workRatio, Math.round((9600 / firstPerson.expectedMinutes) * 1000) / 10);
+  assert.equal(firstPerson.fullAttendance, false, '实到少于应出勤，不是全勤');
+  assert.equal(firstPerson.months[0].fullAttendance, false);
+  assert.equal(typeof secondPerson.actualMinutes, 'number', '待确认也按当前建议值给数');
+  assert.equal(typeof secondPerson.workRatio, 'number');
+  assert.equal(secondPerson.lateCount, 0, '没导入迟到按 0');
+
+  const yearly = response();
+  await ledgerApi.getPersonStatistics({ ...req, query: { period: 'year', value: '2026', scope: 'company' } }, yearly);
+  assert.equal(yearly.statusCode, 200);
+  const yearlyFirst = yearly.body.data.people.find(person => String(person.employeeId) === String(first._id));
+  assert.deepEqual(yearlyFirst.months.map(item => item.month), ['2026-10'], '2026 年从 10 月开始（11、12 月还没到）');
+  assert.equal(yearlyFirst.months[0].fieldworkDays, 2);
+  const yearlySecond = yearly.body.data.people.find(person => String(person.employeeId) === String(second._id));
+  assert.equal(typeof yearlySecond.actualMinutes, 'number', '未确认月份也计入年度实到（取当前建议值）');
+});
+
+test('确认状态可以从已确认退回待确认：实到清空且不再带来源', async t => {
+  const tenantId = id(), employee = user(tenantId);
+  const ledger = ledgerDoc({
+    tenantId,
+    version: 3,
+    rows: [{ employeeId: employee._id, expectedMinutes: 10560, actualMinutes: 9600, actualMinutesSource: 'auto', confirmationState: 'confirmed', note: '已核对', version: 1 }],
+  });
+  t.mock.method(AttendanceMonthLedger, 'findOne', () => query(ledger));
+  t.mock.method(User, 'findOne', () => query(employee));
+  t.mock.method(Tenant, 'findById', () => query(calendarTenant));
+  t.mock.method(AttendanceRequest, 'find', () => query([]));
+  const req = importRequest(tenantId, { role: 'owner' }, {});
+
+  const res = response();
+  await ledgerApi.saveRow({ ...req, params: { employeeId: String(employee._id) }, body: { month: '2026-09', version: 3, confirmationState: 'pending', actualMinutes: null, note: '' } }, res);
+  assert.equal(res.statusCode, 200);
+  assert.equal(ledger.rows[0].confirmationState, 'pending');
+  assert.equal(ledger.rows[0].actualMinutes, null, '退回待确认要清空实到');
+  assert.equal(ledger.rows[0].actualMinutesSource, undefined, '不再保留 auto 来源');
+  assert.equal(ledger.rows[0].note, '');
+
+  // 待确认还带着实到数字 → 400（避免状态与数字自相矛盾）
+  const invalid = response();
+  await ledgerApi.saveRow({ ...req, params: { employeeId: String(employee._id) }, body: { month: '2026-09', version: 3, confirmationState: 'pending', actualMinutes: 480, note: '' } }, invalid);
+  assert.equal(invalid.statusCode, 400);
+  assert.match(invalid.body.error, /实到分钟数必须为空/);
+});
+
+test('全勤标识：当月无请假无旷工无迟到早退且实际出勤不少于应出勤，年统计要求每个月都全勤', () => {
+  const { buildPersonMonthStats, summarizePersonMonths } = ledgerApi._test;
+  const baseRow = {
+    expectedMinutes: 10560,
+    actualMinutes: 10560,
+    confirmationState: 'confirmed',
+    suggestedActualMinutes: 10560,
+    leaveMinutesByType: {},
+    overtimeApprovedMinutes: 0,
+    lateTotal: 0,
+    earlyLeave: 0,
+    importedAt: new Date('2026-10-01T00:00:00Z'),
+    appealApprovedCounts: { lateWithin10: 0, lateOver10: 0, earlyLeave: 0, noClockRecord: 0 },
+  };
+  const full = buildPersonMonthStats({ row: baseRow, fieldworkDays: 0, outingMinutes: 0 });
+  assert.equal(full.fullAttendance, true, '满勤无违纪就是全勤');
+
+  // 没导入迟到记录：不能因为「未知」就判成不是全勤（实到 = 应出勤已经说明没扣减）
+  const noImport = buildPersonMonthStats({ row: { ...baseRow, importedAt: null, lateTotal: null, earlyLeave: null }, fieldworkDays: 0, outingMinutes: 0 });
+  assert.equal(noImport.fullAttendance, true);
+
+  // 任何一项不满足都不是全勤
+  assert.equal(buildPersonMonthStats({ row: { ...baseRow, leaveMinutesByType: { personal: 480 } }, fieldworkDays: 0, outingMinutes: 0 }).fullAttendance, false, '有请假');
+  assert.equal(buildPersonMonthStats({ row: { ...baseRow, actualMinutes: 10080 }, fieldworkDays: 0, outingMinutes: 0 }).fullAttendance, false, '实到少于应出勤');
+  assert.equal(buildPersonMonthStats({ row: { ...baseRow, actualMinutes: null, confirmationState: 'pending' }, fieldworkDays: 0, outingMinutes: 0 }).fullAttendance, true, '还没确认但建议值满勤，按当前值算全勤');
+  assert.equal(buildPersonMonthStats({ row: { ...baseRow, actualMinutes: null, confirmationState: 'pending', suggestedActualMinutes: null }, fieldworkDays: 0, outingMinutes: 0 }).fullAttendance, false, '建议值都算不出来不给全勤');
+  assert.equal(buildPersonMonthStats({ row: { ...baseRow, lateTotal: 1 }, fieldworkDays: 0, outingMinutes: 0 }).fullAttendance, false, '迟到 1 次');
+  assert.equal(buildPersonMonthStats({ row: { ...baseRow, earlyLeave: 1 }, fieldworkDays: 0, outingMinutes: 0 }).fullAttendance, false, '早退 1 次');
+  assert.equal(buildPersonMonthStats({ row: { ...baseRow, lateTotal: 1, appealApprovedCounts: { lateWithin10: 1 } }, fieldworkDays: 0, outingMinutes: 0 }).fullAttendance, true, '迟到被已批申述核减后仍算全勤');
+
+  // 年统计：每个月都全勤才算全年全勤
+  const september = { ...full, month: '2026-09' };
+  const october = { ...full, month: '2026-10' };
+  assert.equal(summarizePersonMonths([september, october]).fullAttendance, true);
+  assert.equal(summarizePersonMonths([september, { ...october, fullAttendance: false }]).fullAttendance, false);
+  assert.equal(summarizePersonMonths([]).fullAttendance, false);
+});
+
+test('统计只列考勤启用（2026-10）之后的月份，之后年份按完整 12 个月展示', async t => {
+  const tenantId = id();
+  const employee = user(tenantId, { profile: { name: '成道峥' }, department: '操作部' });
+  const octoberLedger = ledgerDoc({
+    tenantId,
+    month: '2026-10',
+    rows: [{ employeeId: employee._id, expectedMinutes: 10560, actualMinutes: 10560, confirmationState: 'confirmed', note: '', version: 1 }],
+  });
+  const outing = {
+    type: 'outing',
+    status: 'approved',
+    applicantId: employee._id,
+    startAt: new Date('2026-10-15T09:00:00+08:00'),
+    endAt: new Date('2026-10-15T12:00:00+08:00'),
+    durationMinutes: 180,
+    createdAt: new Date('2026-10-14T02:00:00Z'),
+  };
+  t.mock.method(AttendanceMonthLedger, 'findOne', ({ month }) => query(month === '2026-10' ? octoberLedger : null));
+  t.mock.method(User, 'find', () => query([employee]));
+  t.mock.method(Tenant, 'findById', () => query(calendarTenant));
+  t.mock.method(AttendanceRequest, 'find', () => query([outing]));
+  const req = { tenantId, tenant: calendarTenant, user: { _id: id(), tenantId, status: 'active', role: 'owner' } };
+
+  // 2026 年：只从 10 月开始，未来的 11、12 月还没数据不列出来
+  const yearly = response();
+  await ledgerApi.getPersonStatistics({ ...req, query: { period: 'year', value: '2026', scope: 'company' } }, yearly);
+  assert.equal(yearly.statusCode, 200);
+  const person = yearly.body.data.people.find(item => String(item.employeeId) === String(employee._id));
+  assert.deepEqual(person.months.map(item => item.month), ['2026-10']);
+  assert.equal(person.months[0].actualMinutes, 10560);
+  assert.equal(person.months[0].outingMinutes, 180);
+  assert.equal(person.actualMinutes, 10560, '年度合计只算展示出来的月份');
+
+  // 月统计同样不给「考勤启用之前」的月份
+  const march = response();
+  await ledgerApi.getPersonStatistics({ ...req, query: { period: 'month', value: '2026-03', scope: 'company' } }, march);
+  assert.equal(march.statusCode, 200);
+  assert.equal(march.body.data.people.length, 0);
+
+  // 还没到的年份（2027）没有可展示的月份
+  const nextYearTenant = { settings: { ...calendarTenant.settings, attendanceCalendarYears: [2026, 2027] } };
+  const nextYear = response();
+  await ledgerApi.getPersonStatistics({ ...req, tenant: nextYearTenant, query: { period: 'year', value: '2027', scope: 'company' } }, nextYear);
+  assert.equal(nextYear.statusCode, 200);
+  assert.equal(nextYear.body.data.people.length, 0, '明年的统计现在还没有数据');
+
+  // 已经过去的年份是完整 12 个月，起始月份限制只作用于启用当年
+  const pastYearTenant = { settings: { ...calendarTenant.settings, attendanceCalendarYears: [2025, 2026] } };
+  const pastYear = response();
+  await ledgerApi.getPersonStatistics({ ...req, tenant: pastYearTenant, query: { period: 'year', value: '2025', scope: 'company' } }, pastYear);
+  assert.equal(pastYear.statusCode, 200);
+  assert.equal(pastYear.body.data.people.length, 0, '2025 在考勤启用之前，整年都不展示');
+
+  // 租户可以覆盖起始月份
+  const overridden = { settings: { ...calendarTenant.settings, attendanceStartMonth: '2026-09' } };
+  const withSeptember = response();
+  await ledgerApi.getPersonStatistics({ ...req, tenant: overridden, query: { period: 'year', value: '2026', scope: 'company' } }, withSeptember);
+  assert.deepEqual(withSeptember.body.data.people[0].months.map(item => item.month), ['2026-09', '2026-10']);
+});
+
+test('未启用「确认状态」时：仍可改实到与说明（按已确认/待确认保存），结账不再要求先确认', async t => {
+  const tenantId = id(), employee = user(tenantId);
+  const previous = secrets.ledgerConfirmation;
+  secrets.ledgerConfirmation = false;
+  try {
+    const ledger = {
+      _id: id(), tenantId, month: '2026-10', status: 'open', version: 2, closeAudit: [],
+      rows: [{ employeeId: employee._id, employeeNo: employee.employeeNo, name: '员工', department: '运营', expectedMinutes: 0, actualMinutes: null, confirmationState: 'pending', note: '', version: 0 }],
+      async save() {}
+    };
+    t.mock.method(AttendanceMonthLedger, 'findOne', async () => ledger);
+    t.mock.method(AttendanceMonthLedger, 'findOneAndUpdate', async () => ledger);
+    t.mock.method(AttendanceMonthLedger, 'updateOne', async () => ({ modifiedCount: 1 }));
+    t.mock.method(AttendanceLedgerAudit, 'create', async data => ({ _id: id(), at: data.at }));
+    t.mock.method(User, 'find', () => query([employee]));
+    t.mock.method(User, 'findOne', () => query(employee));
+    t.mock.method(AttendanceRequest, 'find', () => query([]));
+
+    const saveReq = {
+      tenantId, tenant: calendarTenant,
+      user: { _id: id(), tenantId, status: 'active', role: 'owner' },
+      params: { employeeId: String(employee._id) },
+      body: { month: '2026-10', version: 2, confirmationState: 'confirmed', actualMinutes: 10080, note: '手工核对' }
+    };
+    const saveRes = response();
+    await ledgerApi.saveRow(saveReq, saveRes);
+    assert.equal(saveRes.statusCode, 200);
+    assert.equal(saveRes.body.data.row.actualMinutes, 10080, '改实到的操作要保留');
+    assert.equal(saveRes.body.data.row.confirmationState, 'confirmed');
+    assert.equal(saveRes.body.data.row.note, '手工核对');
+
+    // 「无依据」是确认状态专属：未启用时不接受
+    const noBasisRes = response();
+    await ledgerApi.saveRow({ ...saveReq, body: { ...saveReq.body, version: ledger.version, confirmationState: 'no_basis', actualMinutes: null, note: '缺记录' } }, noBasisRes);
+    assert.equal(noBasisRes.statusCode, 400);
+    assert.match(noBasisRes.body.error, /只能填写实到与说明/);
+
+    // 有待确认的行也能结账：只冻结快照
+    const closeRes = response();
+    await ledgerApi.closeMonth({ tenantId, tenant: calendarTenant, user: saveReq.user, body: { month: '2026-10', version: ledger.version } }, closeRes);
+    assert.equal(closeRes.statusCode, 200);
+    assert.equal(ledger.status, 'closed');
+    assert.ok(ledger.closedSnapshot.rows.length);
+  }
+  finally {
+    secrets.ledgerConfirmation = previous;
+  }
+});
+
+test('单人明细：申请明细（带日期）+ 导入的违纪次数 + 汇总口径', async t => {
+  const tenantId = id();
+  const employee = user(tenantId, { profile: { name: '成道峥' }, department: '操作部' });
+  const ledger = ledgerDoc({
+    tenantId,
+    month: '2026-10',
+    rows: [{
+      employeeId: employee._id, expectedMinutes: 8730, actualMinutes: null, confirmationState: 'pending',
+      note: '已核对', lateWithin10: 1, lateOver10: 0, lateTotal: 1, earlyLeave: 2, noClockRecord: 0,
+      importNote: '来自考勤机导出', importedAt: new Date('2026-10-20T02:00:00Z'), version: 1
+    }]
+  });
+  const leave = {
+    type: 'leave', status: 'approved', applicantId: employee._id, leaveType: 'personal',
+    startAt: new Date('2026-10-12T01:00:00Z'), endAt: new Date('2026-10-12T05:00:00Z'),
+    durationMinutes: 240, leaveAllocations: [{ date: '2026-10-12', minutes: 240 }],
+    reason: '家中有事', createdAt: new Date('2026-10-11T02:00:00Z')
+  };
+  const outing = {
+    type: 'outing', status: 'approved', applicantId: employee._id,
+    startAt: new Date('2026-10-15T01:00:00Z'), endAt: new Date('2026-10-15T04:00:00Z'),
+    durationMinutes: 180, reason: '送材料', location: '市民中心', contact: '李主任',
+    createdAt: new Date('2026-10-14T02:00:00Z')
+  };
+  t.mock.method(AttendanceMonthLedger, 'findOne', () => query(ledger));
+  t.mock.method(User, 'find', () => query([employee]));
+  t.mock.method(Tenant, 'findById', () => query(calendarTenant));
+  t.mock.method(AttendanceRequest, 'find', () => query([leave, outing]));
+  const req = { tenantId, tenant: calendarTenant, user: { _id: id(), tenantId, status: 'active', role: 'owner' } };
+
+  const res = response();
+  await ledgerApi.getPersonDetail({ ...req, query: { month: '2026-10', employeeId: String(employee._id), scope: 'company' } }, res);
+  assert.equal(res.statusCode, 200);
+  const data = res.body.data;
+  assert.equal(data.employee.name, '成道峥');
+  assert.equal(data.dayMinutes, 480);
+  assert.equal(data.stats.leaveMinutes, 240);
+  assert.equal(data.stats.outingMinutes, 180);
+  assert.equal(data.stats.lateCount, 1);
+  assert.equal(data.stats.earlyLeaveCount, 2);
+  assert.equal(data.stats.actualMinutes !== null, true, '未确认时也有当前建议值');
+  assert.equal(data.counts.lateTotal, 1);
+  assert.equal(data.counts.importNote, '来自考勤机导出');
+  assert.equal(data.note, '已核对');
+  assert.deepEqual(data.requests.map(item => item.type), ['leave', 'outing'], '申请按时间排序');
+  assert.equal(data.requests[0].leaveType, 'personal');
+  assert.equal(data.requests[1].location, '市民中心');
+
+  // 不在台账范围里的人不给看
+  const otherTenant = id();
+  const denied = response();
+  await ledgerApi.getPersonDetail({ ...req, query: { month: '2026-10', employeeId: String(user(otherTenant)._id), scope: 'company' } }, denied);
+  assert.equal(denied.statusCode, 403);
+
+  // 考勤启用之前没有明细
+  const beforeStart = response();
+  await ledgerApi.getPersonDetail({ ...req, query: { month: '2026-03', employeeId: String(employee._id), scope: 'company' } }, beforeStart);
+  assert.equal(beforeStart.statusCode, 404);
+});
+
+test('外勤只进统计口径：算出已批/待审批时长，但不影响实到与旷工', async t => {
+  const tenantId = id(), employee = user(tenantId);
+  const approved = {
+    applicantId: employee._id, status: 'approved', type: 'outing',
+    startAt: new Date('2026-10-15T01:00:00Z'), endAt: new Date('2026-10-15T04:00:00Z'), durationMinutes: 180
+  };
+  const pending = {
+    applicantId: employee._id, status: 'pending', type: 'outing',
+    startAt: new Date('2026-10-16T01:00:00Z'), endAt: new Date('2026-10-16T03:00:00Z'), durationMinutes: 120
+  };
+  t.mock.method(User, 'find', () => query([employee]));
+  t.mock.method(AttendanceRequest, 'find', () => query([approved, pending]));
+  const rows = await ledgerApi._test.buildRows(
+    { tenantId, user: { _id: id(), role: 'owner' }, tenant: calendarTenant },
+    ledgerApi._test.parseMonth('2026-10'), 'company', { rows: [] }
+  );
+  assert.equal(rows[0].outingApprovedMinutes, 180, '已批外勤进统计');
+  assert.equal(rows[0].pendingOutingMinutes, 120, '待审批外勤单独提示');
+  assert.equal(rows[0].suggestedActualMinutes, rows[0].expectedMinutes, '外勤不抵扣应出勤');
+  assert.equal(rows[0].actualMinutes, null, '外勤不会把实到算出来');
+  const totals = ledgerApi._test.sumRows(rows);
+  assert.equal(totals.outingApprovedMinutes, 180, '合计带上外勤');
+});
+
+test('考勤日志：本月所有申请 + 导入的违纪次数，按时间倒序', async t => {
+  const tenantId = id();
+  const first = user(tenantId, { profile: { name: '成道峥' }, department: '操作部' });
+  const second = user(tenantId, { profile: { name: '张慧慧' }, department: '联运部' });
+  const ledger = ledgerDoc({
+    tenantId,
+    month: '2026-10',
+    rows: [{
+      employeeId: first._id, expectedMinutes: 8730, actualMinutes: null, confirmationState: 'pending',
+      lateWithin10: 1, lateOver10: 0, lateTotal: 1, earlyLeave: 2, noClockRecord: 0,
+      importNote: '来自考勤机', importedAt: new Date('2026-10-20T02:00:00Z'), version: 1
+    }]
+  });
+  const leave = {
+    _id: id(), type: 'leave', status: 'approved', applicantId: first._id, leaveType: 'personal',
+    startAt: new Date('2026-10-12T01:00:00Z'), endAt: new Date('2026-10-12T05:00:00Z'), durationMinutes: 240, reason: '家中有事'
+  };
+  const outing = {
+    _id: id(), type: 'outing', status: 'pending', applicantId: second._id,
+    startAt: new Date('2026-10-15T01:00:00Z'), endAt: new Date('2026-10-15T04:00:00Z'), durationMinutes: 180, reason: '送材料', location: '市民中心'
+  };
+  const appeal = {
+    _id: id(), type: 'appeal', status: 'approved', applicantId: first._id, appealType: 'lateWithin10',
+    occurredOn: '2026-10-08', reason: '打卡机故障'
+  };
+  t.mock.method(AttendanceMonthLedger, 'findOne', () => query(ledger));
+  t.mock.method(User, 'find', () => query([first, second]));
+  t.mock.method(Tenant, 'findById', () => query(calendarTenant));
+  t.mock.method(AttendanceRequest, 'find', () => query([leave, outing, appeal]));
+  const req = { tenantId, tenant: calendarTenant, user: { _id: id(), tenantId, status: 'active', role: 'owner' } };
+
+  const res = response();
+  await ledgerApi.getAttendanceLog({ ...req, query: { month: '2026-10', scope: 'company' } }, res);
+  assert.equal(res.statusCode, 200);
+  const entries = res.body.data.entries;
+  assert.equal(entries.length, 4, '三条申请 + 一条导入');
+  assert.equal(entries[0].kind, 'import', '导入时间 10-20 最新');
+  assert.equal(entries[0].counts.lateTotal, 1);
+  assert.equal(entries[0].importNote, '来自考勤机');
+  assert.deepEqual(entries.slice(1).map(item => item.type).sort(), ['appeal', 'leave', 'outing']);
+  assert.equal(entries[1].kind, 'request');
+  assert.equal(entries[1].name, '张慧慧', '10-15 的外勤排在 10-12 与 10-08 之前');
+  // 时间倒序：导入 10-20 > 外勤 10-15 > 请假 10-12 > 申述 10-08
+  assert.deepEqual(entries.map(item => (item.kind === 'import' ? 'import' : item.type)), ['import', 'outing', 'leave', 'appeal']);
+
+  // 只看本人时只剩自己的记录
+  t.mock.method(User, 'find', () => query([first]));
+  const mineReq = { ...req, user: { _id: first._id, tenantId, status: 'active', role: 'member' } };
+  const mine = response();
+  await ledgerApi.getAttendanceLog({ ...mineReq, query: { month: '2026-10', scope: 'mine' } }, mine);
+  assert.equal(mine.statusCode, 200);
+  assert.equal(mine.body.data.entries.length, 3, '导入 + 请假 + 申述');
+  assert.ok(mine.body.data.entries.every(item => String(item.employeeId) === String(first._id)));
+
+  // 考勤启用之前的月份没有日志
+  const before = response();
+  await ledgerApi.getAttendanceLog({ ...req, query: { month: '2026-03', scope: 'company' } }, before);
+  assert.equal(before.statusCode, 200);
+  assert.equal(before.body.data.entries.length, 0);
 });

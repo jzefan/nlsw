@@ -56,9 +56,14 @@ var tenantSchema = new mongoose.Schema({
     // **必须在这里声明**，否则 strict 模式会静默丢弃写入，配置永远不生效。
     // _id: false —— 时段只是个 {start, end} 对，不需要也不该带子文档 _id（会污染存库数据与前端比较）
     attendanceWorkPeriods: { type: [{ start: String, end: String, _id: false }], default: undefined },
+    // 考勤模块的起始月份（YYYY-MM）：早于它的月份不进统计。不写默认值，读取路径兜底成 2026-10。
+    attendanceStartMonth: String,
     attendanceCalendarOverrides: { type: mongoose.Schema.Types.Mixed, default: {} }, // YYYY-MM-DD: holiday | workday
     attendanceCalendarYears: { type: [Number], default: [] }, // 管理员已确认日历的年份
-    attendanceSaturdayMorningWorkday: { type: Boolean, default: false }, // 每周六上午按工作日计（法定节假日与调休上班日除外）
+    attendanceSaturdayMorningWorkday: { type: Boolean, default: false }, // 每周六按工作日计（法定节假日与调休上班日除外）
+    // 周六的工作时段：开启上面的开关后，周六只按这一段计入工作。
+    // 不写默认值 —— 未配置时由读取路径从工作时段里取第一段（旧行为），一旦手动设置就以这里为准。
+    attendanceSaturdayMorningPeriods: { type: [{ start: String, end: String, _id: false }], default: undefined },
     attendanceGeneralManagerDelegateId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null }, // 总经理本人长假代理审批人
     // 五险一金费率方案（全公司统一）：五险 + 公积金。这里只声明字段、不写默认值，
     // 默认值与补全逻辑统一在 utils/payroll-calculations.js 的

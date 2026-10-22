@@ -11,7 +11,7 @@ const { validateWorkPeriods, getAttendancePolicy, DEFAULT_WORK_PERIODS } = requi
  */
 test('Tenant schema 声明了考勤相关的配置字段（否则写入被 strict 静默丢弃）', () => {
   const paths = Tenant.schema.paths;
-  for (const key of ['settings.attendanceWorkPeriods', 'settings.attendanceSaturdayMorningWorkday', 'settings.attendanceEnabled', 'settings.attendanceCalendarOverrides']) {
+  for (const key of ['settings.attendanceWorkPeriods', 'settings.attendanceSaturdayMorningWorkday', 'settings.attendanceSaturdayMorningPeriods', 'settings.attendanceStartMonth', 'settings.attendanceEnabled', 'settings.attendanceCalendarOverrides']) {
     assert.ok(paths[key], `Tenant schema 未声明 ${key}，写入会被 strict 静默丢弃`);
   }
 });
@@ -41,11 +41,28 @@ test('配置成 8:00–12:00 + 13:00–18:00 时应出勤与 hoursPerDay 一起�
   assert.deepEqual(policy.intervalMinutes.map(item => item.end - item.start), [240, 300]);
 });
 
-test('周六上午上班的时段从工作时段切出来，起止时间改了它跟着变', () => {
+test('周六上班的时段默认从工作时段切出来，起止时间改了它跟着变', () => {
   const policy = getAttendancePolicy({ settings: { attendanceSaturdayMorningWorkday: true, attendanceWorkPeriods: [{ start: '08:00', end: '12:00' }, { start: '13:00', end: '18:00' }] } });
   assert.equal(policy.saturdayMorning, true);
   // 上午 + 下午之间有休息间隔，所以周六只取到 08:00–12:00
   assert.deepEqual(policy.morningIntervals, [{ start: '08:00', end: '12:00' }]);
+});
+
+test('周六时段可以单独设置：配了就按配置，不再跟着工作时段跑', () => {
+  const configured = getAttendancePolicy({ settings: {
+    attendanceSaturdayMorningWorkday: true,
+    attendanceSaturdayMorningPeriods: [{ start: '9:00', end: '11:30' }],
+    attendanceWorkPeriods: [{ start: '08:00', end: '12:00' }, { start: '13:00', end: '18:00' }],
+  } });
+  assert.deepEqual(configured.morningIntervals, [{ start: '09:00', end: '11:30' }], '一位数小时会补零');
+  assert.deepEqual(configured.morningIntervalMinutes, [{ start: 540, end: 690 }]);
+
+  // 开关关着时配置不生效（周六仍是休息日）
+  const disabled = getAttendancePolicy({ settings: {
+    attendanceSaturdayMorningWorkday: false,
+    attendanceSaturdayMorningPeriods: [{ start: '09:00', end: '11:30' }],
+  } });
+  assert.deepEqual(disabled.morningIntervals, []);
 });
 
 test('工作时段校验：接受 1 段或 2 段合法配置', () => {

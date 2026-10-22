@@ -3,7 +3,64 @@ import { useAxios } from '@/composables/use-axios'
 const { axiosInstance } = useAxios()
 
 export type AttendanceRequestView = 'mine' | 'inbox' | 'history' | 'team'
-export type AttendanceRequestKind = 'leave' | 'overtime' | 'fieldwork' | 'appeal'
+export type AttendanceRequestKind = 'leave' | 'overtime' | 'fieldwork' | 'outing' | 'appeal'
+
+/** 请假修改的审批链：结构与原申请的审批链一致。 */
+export type AttendanceApproval = { approverId?: string, approverName?: string, role?: string, status?: string, comment?: string, reviewedAt?: string }
+
+/**
+ * 已通过申请的取消：批准前申请仍是「已通过」，批准后才置为已取消。
+ * 审批链与申请本身一致（直属经理 / 总经理）。
+ */
+export interface AttendanceRequestCancel {
+  status?: 'pending' | 'approved' | 'rejected' | string
+  reason?: string
+  approvals?: AttendanceApproval[]
+  currentApproverId?: string | null
+  requestedAt?: string
+  decidedAt?: string
+  decidedById?: string
+  decisionComment?: string
+}
+
+/**
+ * 请假修改：新值先挂在这里，审批通过后后端才写回主文档。
+ * `previous` 是提交时的原值快照，界面用它展示「原值 → 新值」。
+ */
+export interface AttendanceRequestEdit {
+  status?: 'pending' | 'approved' | 'rejected' | string
+  /** 请假 */
+  leaveType?: string
+  /** 加班 */
+  compensation?: string
+  startAt?: string
+  endAt?: string
+  durationMinutes?: number
+  /** 加班 / 出差 */
+  location?: string
+  /** 出差 */
+  contact?: string
+  workContent?: string
+  reason?: string
+  /** 提交修改时的原值快照，界面用它展示「原值 → 新值」（批准后主字段已被覆盖） */
+  previous?: {
+    leaveType?: string
+    compensation?: string
+    startAt?: string
+    endAt?: string
+    durationMinutes?: number
+    location?: string
+    contact?: string
+    workContent?: string
+    reason?: string
+  }
+  approvals?: AttendanceApproval[]
+  currentApproverId?: string | null
+  requestedAt?: string
+  decidedAt?: string
+  decidedById?: string
+  decisionComment?: string
+}
 
 // Keep the API shape permissive while the attendance service contract is being finalized.
 export interface AttendanceRequest {
@@ -35,6 +92,11 @@ export interface AttendanceRequest {
   compensation?: 'comp_time' | 'overtime_pay' | 'none' | string
   /** 审批链：approverName 由后端补上（审批链本身只存 approverId），详情时间线要显示「谁在审 / 谁审过了」。 */
   approvals?: { approverId?: string, approverName?: string, role?: string, status?: string, comment?: string, reviewedAt?: string }[]
+  /** 最近一次请假修改（待审批 / 已通过 / 已驳回）；批准前主字段仍是原值。 */
+  edit?: AttendanceRequestEdit | null
+  /** 已通过申请的取消（待审批 / 已生效 / 被驳回）。 */
+  cancel?: AttendanceRequestCancel | null
+  cancelledAt?: string
   currentApproverId?: string | null
   createdAt?: string
   withdrawnAt?: string
@@ -120,9 +182,12 @@ export interface AttendanceLedgerRow {
   overtimePayMinutes: number
   overtimeUncompensatedMinutes?: number
   fieldworkApprovedMinutes: number
+  /** 外勤：只做统计展示（上班时间外出），不抵扣应出勤、也不影响实到与旷工 */
+  outingApprovedMinutes: number
   /** 待审批（未批完）的申请时长：只作提示，不并入已批口径、不参与实到；已结账月份没有这几个字段。 */
   pendingOvertimeMinutes?: number
   pendingFieldworkMinutes?: number
+  pendingOutingMinutes?: number
   pendingLeaveMinutes?: number
   /** 待审批的请假没有按天分摊，算不出时长，只能提示「有待审批请假」。 */
   pendingLeaveUnreconciled?: boolean
@@ -182,6 +247,7 @@ export interface AttendanceLedgerTotals {
   overtimeCompTimeMinutes?: number
   overtimePayMinutes?: number
   fieldworkApprovedMinutes?: number
+  outingApprovedMinutes?: number
   actualMinutes?: number | null
   pendingCount?: number
   confirmedCount?: number
@@ -197,6 +263,119 @@ export interface AttendanceLedger {
   dayMinutes?: number
   rows: AttendanceLedgerRow[]
   totals: AttendanceLedgerTotals
+}
+
+/** 单人当月明细里的一条申请（请假/加班/出差/外勤/申述）。 */
+export interface AttendancePersonDetailRequest {
+  id?: string
+  type: string
+  status: string
+  leaveType?: string
+  compensation?: string
+  occurredOn?: string
+  appealType?: string
+  startAt?: string | null
+  endAt?: string | null
+  durationMinutes?: number | null
+  reason?: string
+  location?: string
+  contact?: string
+}
+
+/** 单人当月明细：申请明细 + 导入的违纪次数 + 汇总口径。 */
+export interface AttendancePersonDetail {
+  month: string
+  dayMinutes: number
+  employee: { employeeId: string, name: string, department: string }
+  stats: AttendancePersonStats
+  note: string
+  suggestedActualNote: string
+  counts: {
+    lateWithin10: number | null
+    lateOver10: number | null
+    lateTotal: number | null
+    earlyLeave: number | null
+    noClockRecord: number | null
+    importNote: string
+    importedAt: string | null
+  }
+  requests: AttendancePersonDetailRequest[]
+}
+
+/** 考勤日志的一条记录：申请单或一次导入。 */
+export interface AttendanceLogEntry {
+  kind: 'request' | 'import'
+  id: string
+  at: string | null
+  employeeId: string
+  name: string
+  department: string
+  // 申请单
+  type?: string
+  status?: string
+  leaveType?: string
+  compensation?: string
+  appealType?: string
+  occurredOn?: string
+  startAt?: string | null
+  endAt?: string | null
+  durationMinutes?: number | null
+  reason?: string
+  location?: string
+  contact?: string
+  // 导入记录（只有当月次数，没有具体日期）
+  counts?: {
+    lateWithin10: number | null
+    lateOver10: number | null
+    lateTotal: number | null
+    earlyLeave: number | null
+    noClockRecord: number | null
+  }
+  importNote?: string
+}
+
+export interface AttendanceLog {
+  month: string
+  scope: AttendanceLedgerScope
+  entries: AttendanceLogEntry[]
+}
+
+/** 按人统计的一列数据；null 表示「未知」（还没导入 / 还没确认），展示成「—」而不是 0。 */
+export interface AttendancePersonStats {
+  expectedMinutes: number | null
+  actualMinutes: number | null
+  lateCount: number | null
+  earlyLeaveCount: number | null
+  absenceMinutes: number | null
+  overtimeMinutes: number
+  fieldworkDays: number
+  outingMinutes: number
+  leaveMinutes: number
+  /** 工作比率（%）：实到 ÷ 应出勤；未知时为 null */
+  workRatio: number | null
+  /** 全勤：无请假、无旷工、无迟到早退，且实际出勤不少于应出勤 */
+  fullAttendance: boolean
+}
+
+export interface AttendancePersonStatsMonth extends AttendancePersonStats {
+  month: string
+}
+
+export interface AttendancePersonStatsPerson extends AttendancePersonStats {
+  employeeId: string
+  name: string
+  department: string
+  /** 年统计时是逐月明细；月统计时只有一项 */
+  months: AttendancePersonStatsMonth[]
+}
+
+export interface AttendancePersonStatistics {
+  period: 'month' | 'year'
+  value: string
+  scope: AttendanceLedgerScope
+  /** 1 个工作日 = 多少分钟，用来把旷工分钟换算成天 */
+  dayMinutes: number
+  people: AttendancePersonStatsPerson[]
 }
 
 export interface AttendanceLedgerStatistics {
@@ -225,6 +404,7 @@ export const payrollComponentFields = [
   ['sickLeaveDeductionCents', '病假'],
   ['personalLeaveDeductionCents', '事假'],
   ['absenceDeductionCents', '旷工'],
+  ['specialAdditionalDeductionCents', '专项附加扣除'],
   ['incomeTaxCents', '个人所得税扣款'],
 ] as const
 
@@ -258,6 +438,41 @@ export async function reviewAttendanceRequest(id: string, decision: 'approve' | 
   return response.data
 }
 
+/**
+ * 提交申请修改（请假 / 加班 / 出差）：新值先进入待审批，通过后才写回原申请。
+ * 各类型只带自己的字段：请假 leaveType；加班 compensation/location/workContent；出差 location/contact/workContent。
+ */
+export async function updateAttendanceRequest(id: string, data: { startAt: string, endAt: string, reason: string, leaveType?: string, compensation?: string, location?: string, contact?: string, workContent?: string }) {
+  const response = await axiosInstance.post<AttendanceResponse<AttendanceRequest>>(`/attendance/requests/${encodeURIComponent(id)}/edit`, data)
+  return response.data
+}
+
+export async function withdrawAttendanceRequestEdit(id: string) {
+  const response = await axiosInstance.post<AttendanceResponse<AttendanceRequest>>(`/attendance/requests/${encodeURIComponent(id)}/edit/withdraw`)
+  return response.data
+}
+
+export async function reviewAttendanceRequestEdit(id: string, decision: 'approve' | 'reject', comment = '') {
+  const response = await axiosInstance.post<AttendanceResponse<AttendanceRequest>>(`/attendance/requests/${encodeURIComponent(id)}/edit/review`, { decision, comment })
+  return response.data
+}
+
+/** 申请取消（仅已通过的单据）：提交后等上级审批，批准才生效。 */
+export async function cancelAttendanceRequest(id: string, reason: string) {
+  const response = await axiosInstance.post<AttendanceResponse<AttendanceRequest>>(`/attendance/requests/${encodeURIComponent(id)}/cancel`, { reason })
+  return response.data
+}
+
+export async function withdrawAttendanceRequestCancel(id: string) {
+  const response = await axiosInstance.post<AttendanceResponse<AttendanceRequest>>(`/attendance/requests/${encodeURIComponent(id)}/cancel/withdraw`)
+  return response.data
+}
+
+export async function reviewAttendanceRequestCancel(id: string, decision: 'approve' | 'reject', comment = '') {
+  const response = await axiosInstance.post<AttendanceResponse<AttendanceRequest>>(`/attendance/requests/${encodeURIComponent(id)}/cancel/review`, { decision, comment })
+  return response.data
+}
+
 export async function getAttendancePeople() {
   const response = await axiosInstance.get<AttendanceResponse<AttendancePerson[]>>('/attendance/users/people')
   return response.data
@@ -284,8 +499,14 @@ export interface AttendanceSaturdayMorning {
   periods: { start: string, end: string }[]
 }
 
-export async function saveAttendanceCalendarSaturdayMorning(enabled: boolean) {
-  const response = await axiosInstance.post<AttendanceResponse<AttendanceSaturdayMorning>>('/attendance/calendar/saturday-morning', { enabled })
+/**
+ * 周六按工作日计 + 周六的工作时段（可单独设置，不传则沿用「从工作日时段里取第一段」）。
+ */
+export async function saveAttendanceCalendarSaturdayMorning(enabled: boolean, period?: { start: string, end: string }) {
+  const response = await axiosInstance.post<AttendanceResponse<AttendanceSaturdayMorning>>('/attendance/calendar/saturday-morning', {
+    enabled,
+    ...(period ? { start: period.start, end: period.end } : {}),
+  })
   return response.data
 }
 
@@ -334,6 +555,24 @@ export async function getAttendanceLedger(month: string, scope: AttendanceLedger
 
 export async function getAttendanceLedgerStatistics(period: 'month' | 'year', value: string, scope: AttendanceLedgerScope) {
   const response = await axiosInstance.get<AttendanceResponse<AttendanceLedgerStatistics>>('/attendance/ledger/statistics', { params: { period, value, scope } })
+  return response.data
+}
+
+/** 考勤日志：本月所有人的申请与导入记录（统计下拉里的「考勤日志」）。 */
+export async function getAttendanceLog(month: string, scope: AttendanceLedgerScope) {
+  const response = await axiosInstance.get<AttendanceResponse<AttendanceLog>>('/attendance/ledger/attendance-log', { params: { month, scope } })
+  return response.data
+}
+
+/** 单人当月明细：台账页每个人「明细」弹窗用。 */
+export async function getAttendancePersonDetail(month: string, employeeId: string, scope: AttendanceLedgerScope) {
+  const response = await axiosInstance.get<AttendanceResponse<AttendancePersonDetail>>('/attendance/ledger/person-detail', { params: { month, employeeId, scope } })
+  return response.data
+}
+
+/** 按人统计（月 / 年）：台账页「统计」下拉里的月统计 / 年统计。 */
+export async function getAttendancePersonStatistics(period: 'month' | 'year', value: string, scope: AttendanceLedgerScope) {
+  const response = await axiosInstance.get<AttendanceResponse<AttendancePersonStatistics>>('/attendance/ledger/person-stats', { params: { period, value, scope } })
   return response.data
 }
 
@@ -425,6 +664,7 @@ export interface AttendanceApprovalCounts {
   leave: number
   overtime: number
   fieldwork: number
+  outing: number
   appeal: number
   total: number
 }

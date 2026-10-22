@@ -4,12 +4,20 @@
 本文件只放跨模块判据。验证分级 L0–L3 见 `AGENTS.md` §2。
 
 ## 环境 / 验证
+- **改文件前先看换行符**：仓库里有 CRLF（且与 LF 混合）的文件，例如 `front_end/src/pages/bills/list.vue`
+  （1314/1354 行是 CRLF）。用 Edit/Write 改会把**整个文件**转成 LF，`git diff` 从几十行炸成几千行。
+  → 这类文件用 `python3` 改：读 `open(p, encoding='utf-8', newline='')`、写 `newline=''`
+  （**读也要带 newline=''**，否则 universal newlines 会把 `\r\n` 读成 `\n`），改完 `git diff --stat` 核对行数。
 - `npm run dev` = `node --watch app.js`；`--watch` **不监听** `.env`/`views`/`public`/`data`/`uploads`。
   别 kill 用户正在跑的进程（1080 后端 / 5173 vite）。`npm run lint` 本就跑不起来（ESLint 9 vs v8 配置）。
 - 验证：`npx vue-tsc -b`；`npx vite build --outDir .build-checkMMDD --emptyOutDir`（**每次换新目录名**）；
   全量 `node --test test/*.test.js`。
-- **既有失败**（2026-10-06 确认，改动前后一致，别当回归）：`payroll-standard-draft` 3、
-  `vessel-settle-weight-range` 1、`deploy-script-pm2` 1。细节与测试桩写法 → `topics/verify-and-stubs.md`。
+  **`npx vite` 必须在 `front_end/` 里跑**：在仓库根目录跑会去联网装 vite@8.3.4 并卡在交互确认（假死）。
+  且 `cd X && cmd` 之后 cwd 不保证保持，构建命令里自带 `cd front_end &&`。
+- **既有失败**（2026-10-17 复核）：`vessel-settle-weight-range` 1、`deploy-script-pm2` 1。
+  工资那套 `payroll-*.test.js` **已全绿（108/108）** —— 原先 `payroll-standard-draft` 那 3 条
+  是测试桩过时（组件新增了 `useDevice` 与 `@/constants/payroll-fields` 依赖没补），2026-10-17 修好了。
+  细节与测试桩写法 → `topics/verify-and-stubs.md`。
 
 ## 前端（详版 → `topics/frontend-traps.md`）
 - **别给布局加 `:key="route"`**（`App.vue` 已移除）：绑整个 route 对象会让**整棵布局连侧栏一起重建**。
@@ -40,6 +48,9 @@
   **新模块一律走这两个，不要散着判 role / userid / title。**
 - **`privilege: ['admin']` 只管老业务模块**（订单、运单、结算、报表），在用章 / 考勤 / 员工资料 / 工资里
   **一律不生效**（403，有意为之）。
+- **例外：工资条「清除」连全权身份也不给** —— 只认 `payrollRoles.includes('finance')`
+  （后端 `payroll.js:isFinanceRole` / 前端 `payroll.ts:canClearPayroll`），登录名 admin / owner / gm / ceo
+  一律 403。不可逆删除不跟「全权」走，别顺手改成 `isFullPrivilegeUser()`。
 - **gm/ceo 在考勤台账与工作日历是只读**：`isMonthAdmin` 判「能不能改数据」，
   **不能用 `isFullPrivilegeUser()`**（否则 gm/ceo 跟着放行，与只读矛盾）。
 - 用章权限只来自「身份」或「用章设置里的指派」；员工资料仅三种全权身份；
@@ -80,7 +91,7 @@
 
 ## topics 索引（需要时再读）
 - `permissions.md` 权限 / 身份 / 审批拓扑 / strict 坑细则
-- `frontend-traps.md` 布局·滚动·封装组件·层叠 细则
+- `frontend-traps.md` 布局·滚动·封装组件·层叠·**添加到桌面（PWA）** 细则
 - `verify-and-stubs.md` 验证命令、既有失败、测试桩写法
 - `receipt-storage.md` 回单路径、批量压缩脚本、前端 canvas 压缩、磁盘与 `/mnt/data`
 - `deploy.md` 部署脚本的两份手工清单、远程 Node 目录探测、判活方式
@@ -88,7 +99,7 @@
 - `attendance-ledger.md` 月台账状态机、结账前置、导入、实到自动计算
 - `attendance-requests.md` 三种申请的共用列表、时长口径、附件预览、考勤申述
 - `seal.md` 用章审批人配置与会签口径
-- `payroll-and-notice.md` 薪资费率、工资条发布与再发布、节日福利、薪资统计口径、小票·通知·移动端
+- `payroll-and-notice.md` 薪资费率、工资条发布与再发布、节日福利、薪资统计口径、**专项附加扣除与个税累计口径**、小票·通知·移动端
 - `settle-vessel-price.md` 结算价格输入（客户/代收代付+车船，3 个带「打包价」的弹窗）：`vessel_price`/`veh_price` 恒为元/吨、
   `price_mode` 只记录入方式不参与换算、**入库用精确值 / 显示才取整 / 切换方式从精确值重算**（换算共用 `pages/settle/price-mode.ts`）、
   接口车辆副本来自 Invoice 侧

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
-import { Check, ChevronDown, ChevronUp, FileEdit, Gift, RotateCcw, Send, SlidersHorizontal, Upload, Wallet } from 'lucide-vue-next'
+import { Check, ChevronDown, ChevronUp, FileEdit, Gift, RotateCcw, Send, SlidersHorizontal, Trash2, Upload, Wallet } from 'lucide-vue-next'
 import { toast } from 'vue-sonner'
 
 import {
@@ -20,6 +20,7 @@ import { Drawer, DrawerContent, DrawerHeader, DrawerTitle, DrawerTrigger } from 
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import PayslipReceipt from '@/components/payslip-receipt.vue'
 import PayslipTable from '@/components/payslip-table.vue'
@@ -29,6 +30,8 @@ import PayrollTaxHint from '@/pages/attendance/components/PayrollTaxHint.vue'
 import PayrollWelfareDialog from '@/pages/attendance/components/PayrollWelfareDialog.vue'
 import {
   addPayrollPayment,
+  clearPayrollStatement,
+  clearPayrollStatements,
   getPayrollStatements,
   getPayrollTaxBasis,
   publishPayrollStatement,
@@ -46,15 +49,19 @@ import { useAuthStore } from '@/stores/auth'
 import { useDevice } from '@/composables/use-device'
 import { leaveLabel } from '@/constants/attendance-labels'
 import {
+  additionalDeductionLabel,
+  payrollAdditionalDeductionOptions,
   payrollAttendanceDeductionKeys,
   payrollEmployeeDeductionKeys,
   payrollIncomeKeys,
+  payrollTaxOnlyKeys,
   payrollTotalsLabels,
   showPayrollPayments,
 } from '@/constants/payroll-fields'
 import { computeCumulativeIncomeTax, type CumulativeTaxBreakdown } from '@/utils/income-tax'
 import {
   centsToYuanInput,
+  canClearPayroll,
   canEditPayroll,
   canViewCompanyPayroll,
   computeStandardContributions,
@@ -63,7 +70,9 @@ import {
   formatMinutes,
   formatPayrollMonthLabel,
   getBeijingMonth,
+  parseSignedYuanToCents,
   parseYuanToCents,
+  shiftMonth,
   wallClockToIso,
 } from '@/utils/payroll'
 
@@ -74,6 +83,8 @@ type PayrollComponentKey = keyof PayrollComponents
 const canEdit = computed(() => canEditPayroll(authStore.user))
 /** 财务可编辑；总经理、董事长只读查看全员工资。 */
 const canViewCompany = computed(() => canViewCompanyPayroll(authStore.user))
+/** 清除工资条不可恢复，只给薪资角色「财务」——后端也只认这个角色，前端入口跟着它走。 */
+const canClear = computed(() => canClearPayroll(authStore.user))
 const importOpen = ref(false)
 const publishOpen = ref(false)
 const welfareOpen = ref(false)
@@ -85,7 +96,12 @@ const legacyTabRoutes: Record<string, string> = {
   statistics: '/attendance/payroll/statistics',
   settings: '/attendance/payroll/settings',
 }
-const month = ref(getBeijingMonth())
+/** 工资表默认看**上月**：本月通常是在录上月、发上月的工资；「当月」留给当月提前录入的场景。 */
+const currentMonth = getBeijingMonth()
+const previousMonth = shiftMonth(currentMonth, -1)
+const month = ref(previousMonth)
+/** 「上月 / 当月」切换的高亮从 month 反推：用月份选择器跳到别的月份时，两个都不亮才是实话。 */
+const monthPreset = computed(() => (month.value === currentMonth ? 'current' : month.value === previousMonth ? 'previous' : ''))
 const rows = ref<PayrollStatementRow[]>([])
 const totals = ref<PayrollStatements['totals'] | null>(null)
 /** 当月考勤台账状态：整月一个口径，用于「考勤」列与发布前置条件。 */
@@ -107,6 +123,8 @@ const loading = ref(false)
 const loadError = ref(false)
 /** 待发布人数：存了草稿还没发布的人，用于「批量发布」按钮上的提示。 */
 const publishableCount = computed(() => rows.value.filter((row) => row.statementStatus === 'draft').length)
+/** 本月已录入工资条的人数（草稿或已发布）：批量清除删掉的就是这些人。 */
+const recordedCount = computed(() => rows.value.filter((row) => row.statementStatus !== 'missing').length)
 const editingRow = ref<PayrollStatementRow | null>(null)
 /** 输入框可能被 <input type="number"> 转成数字，所以草稿允许 string | number。 */
 const componentsDraft = ref<Record<PayrollComponentKey, string | number>>(
@@ -124,6 +142,24 @@ const actionType = ref<'' | 'publish' | 'withdraw'>('')
 const actionRow = ref<PayrollStatementRow | null>(null)
 const actionReason = ref('')
 const actionBusy = ref(false)
+/** 清除确认框的目标：整月或某一行；空串表示不弹。 */
+const clearTarget = ref<'' | 'month' | 'row'>('')
+const clearRow = ref<PayrollStatementRow | null>(null)
+const clearBusy = ref(false)
+
+/**
+ * 清除确认框里要列明的后果：将删掉多少份、其中多少份已发布过、合计实发金额、连带删掉多少条发放记录。
+ * 整月口径按表格里「已录入」的行算（与用户看到的一致）；单人口径只看那一行。
+ */
+const clearImpact = computed(() => {
+  const targets = clearTarget.value === 'row' ? (clearRow.value ? [clearRow.value] : []) : rows.value.filter((row) => row.statementStatus !== 'missing')
+  return {
+    count: targets.length,
+    published: targets.filter((row) => row.statementStatus === 'published' || row.publishedTotals).length,
+    netPayCents: targets.reduce((sum, row) => sum + ((row.publishedTotals ?? row.totals)?.netPayCents ?? 0), 0),
+    payments: targets.reduce((sum, row) => sum + (row.paymentHistory?.length ?? 0), 0),
+  }
+})
 const paymentRow = ref<PayrollStatementRow | null>(null)
 const paymentDialogOpen = ref(false)
 const paymentBusy = ref(false)
@@ -145,6 +181,15 @@ const componentGroups: { title: string, fields: readonly (readonly [PayrollCompo
   { title: '公司承担', fields: payrollComponentFields.filter(([key]) => key === 'employerSocialInsuranceCents' || key === 'employerHousingFundCents') },
   { title: '个人扣款', fields: payrollComponentFields.filter(([key]) => payrollEmployeeDeductionKeys.includes(key) || payrollAttendanceDeductionKeys.includes(key)) },
 ]
+// 专项附加扣除不在上面三组里：它要按 6 个法定项目分项填写，单独用一段专门的界面（见模板 deduction 段）
+
+/**
+ * 录入框里的「元」→「分」。专项附加扣除是唯一允许负数的一项，走有符号口径；
+ * 其余录入项仍是「非负、最多两位小数」，与后端 validatePayrollComponents 的校验保持一致。
+ */
+function parseComponentInput(key: PayrollComponentKey, value: string | number | null | undefined) {
+  return payrollTaxOnlyKeys.includes(key) ? parseSignedYuanToCents(value) : parseYuanToCents(value)
+}
 const totalFields = (
   [
     'incomeSubtotalCents',
@@ -327,11 +372,80 @@ function standardComponents(row: PayrollStatementRow): Partial<Record<PayrollCom
   }
 }
 
+/**
+ * 专项附加扣除（6 个法定项目）：项目与默认金额来自**薪资标准**，这里按本月实际金额填。
+ * 只显示「标准里勾选的 + 本月已保存的 + 临时补充的」三类项目；合计写进
+ * components.specialAdditionalDeductionCents，个税只认这个合计（见 utils/income-tax.ts）。
+ * 金额允许负数（当期冲回多计的扣除）。
+ */
+const deductionDraft = ref<Record<string, string>>({})
+/** 标准里没勾、本月临时要补填的项目。 */
+const extraDeductionKeys = ref<string[]>([])
+const extraDeductionOpen = ref(false)
+/** 旧数据 / Excel 导入只有合计没有分项时的合计（分）：分项一个都没填时沿用它，别把已有金额清零。 */
+const legacyDeductionCents = ref(0)
+
+/** 本月要显示的项目：标准勾选 ∪ 已保存明细 ∪ 临时补充，按法定顺序排。 */
+const visibleDeductionKeys = computed(() => {
+  const keys = new Set<string>([
+    ...(editingRow.value?.standard?.additionalDeductions ?? []).map(item => item.key),
+    ...(editingRow.value?.additionalDeductionItems ?? []).map(item => item.key),
+    ...extraDeductionKeys.value,
+  ])
+  return payrollAdditionalDeductionOptions.map(option => option.key as string).filter(key => keys.has(key))
+})
+
+/** 还没显示出来的项目（「补充其他项目」里可选）。 */
+const hiddenDeductionKeys = computed(() => payrollAdditionalDeductionOptions
+  .map(option => option.key as string)
+  .filter(key => !visibleDeductionKeys.value.includes(key)))
+
+/** 分项合计（分）：任一项填错返回 null（此时不给个税估值、也不允许保存）。 */
+const deductionTotalCents = computed<number | null>(() => {
+  let total = 0
+  let filled = false
+  for (const key of visibleDeductionKeys.value) {
+    const raw = deductionDraft.value[key]
+    if (!String(raw ?? '').trim()) continue
+    const cents = parseSignedYuanToCents(raw)
+    if (cents === null) return null
+    total += cents
+    filled = true
+  }
+  // 一个分项都没填、但这条工资条本来就只有一个合计（旧数据/导入）→ 保留原合计
+  return filled || !legacyDeductionCents.value ? total : legacyDeductionCents.value
+})
+
+/** 保存时提交的分项：只提交填了金额的项目（留空＝这一项本月不计）。 */
+const deductionItemsPayload = computed(() => visibleDeductionKeys.value
+  .filter(key => String(deductionDraft.value[key] ?? '').trim())
+  .map(key => ({ key, amountCents: parseSignedYuanToCents(deductionDraft.value[key]) ?? 0 })))
+
+/**
+ * 「补充其他项目」的样子：**虚线下划线 + 淡蓝底**（不要虚线边框 —— 两个虚线叠在一起像占位空框）。
+ * 之前它是个 ghost 按钮、贴在合计行右侧，用户看不出能点（2026-10-17 反馈），
+ * 统一成「这里可以点」的外观，并把它挪到「没有勾选项目」那句提示的后面。
+ */
+const extraDeductionTriggerClass = 'inline-flex items-center rounded bg-blue-500/10 px-1.5 py-0.5 text-xs font-medium text-blue-700 underline decoration-dashed underline-offset-2 transition-colors hover:bg-blue-500/20 dark:text-blue-300 dark:bg-blue-400/10'
+
+/** 把这个月临时要补的项目加进表单（标准里没勾它）。面板不收起，方便连着补两三项。 */
+function addExtraDeduction(key: string) {
+  if (!extraDeductionKeys.value.includes(key)) extraDeductionKeys.value = [...extraDeductionKeys.value, key]
+  deductionDraft.value[key] = centsToYuanInput(0)
+}
+
 /** 录入表单当前各项金额（分）；有任一项填不完整就返回 null，此时不给个税估值。 */
 const draftCents = computed<Record<PayrollComponentKey, number> | null>(() => {
   const result = {} as Record<PayrollComponentKey, number>
   for (const [key] of payrollComponentFields) {
-    const cents = parseYuanToCents(componentsDraft.value[key])
+    // 专项附加扣除的合计由 6 个分项算出来，界面上没有单独的合计输入框
+    if (key === 'specialAdditionalDeductionCents') {
+      const total = deductionTotalCents.value
+      if (total === null) return null
+      result[key] = total
+      continue
+    }
+    const cents = parseComponentInput(key, componentsDraft.value[key])
     if (cents === null) return null
     result[key] = cents
   }
@@ -343,7 +457,7 @@ const draftCents = computed<Record<PayrollComponentKey, number> | null>(() => {
  * 让财务一眼看出哪些是「已带出/已填」的、哪些还是空的，不用逐格去读数字。
  */
 function hasAmount(key: PayrollComponentKey) {
-  const cents = parseYuanToCents(componentsDraft.value[key])
+  const cents = parseComponentInput(key, componentsDraft.value[key])
   return cents !== null && cents !== 0
 }
 
@@ -365,6 +479,9 @@ const taxBreakdown = computed<CumulativeTaxBreakdown | null>(() => {
     cumulativeIncomeCents: basis.cumulativeIncomeCents + currentIncomeCents,
     cumulativeSpecialDeductionCents:
       basis.cumulativeSpecialDeductionCents + cents.employeeSocialInsuranceCents + cents.employeeHousingFundCents,
+    // 专项附加扣除在个税公式里是与「专项扣除（三险一金个人）」并列的另一个减项，别合并成一个数
+    cumulativeAdditionalDeductionCents:
+      (basis.cumulativeAdditionalDeductionCents ?? 0) + cents.specialAdditionalDeductionCents,
     cumulativeWithheldTaxCents: basis.cumulativeWithheldTaxCents,
   })
 })
@@ -435,6 +552,21 @@ function openEditor(row: PayrollStatementRow) {
       return [key, centsToYuanInput(typeof saved === 'number' ? saved : standard?.[key])]
     }),
   ) as Record<PayrollComponentKey, string>
+  // 专项附加扣除：本月已保存的分项优先，没有就用薪资标准里的默认金额；两者都没有就留空
+  const savedDeductions = row.additionalDeductionItems ?? []
+  const standardDeductions = row.standard?.additionalDeductions ?? []
+  deductionDraft.value = Object.fromEntries(
+    payrollAdditionalDeductionOptions.map(({ key }) => {
+      const saved = savedDeductions.find(item => item.key === key)
+      const fromStandard = standardDeductions.find(item => item.key === key)
+      if (!saved && !fromStandard) return [key, '']
+      return [key, centsToYuanInput(saved?.amountCents ?? fromStandard?.amountCents ?? 0)]
+    }),
+  )
+  extraDeductionKeys.value = []
+  extraDeductionOpen.value = false
+  // 只有合计、没有分项的旧数据/导入数据：记住这个合计，免得一保存就被清零
+  legacyDeductionCents.value = savedDeductions.length ? 0 : (row.components?.specialAdditionalDeductionCents ?? 0)
   adoptCurrentTax()
   taxBasisState.value = 'idle'
   taxBasis.value = null
@@ -467,7 +599,17 @@ function saveDraft() {
   if (!row) return
   const components = {} as PayrollComponents
   for (const [key, label] of payrollComponentFields) {
-    const cents = parseYuanToCents(componentsDraft.value[key])
+    // 专项附加扣除的合计由 6 个分项算出来，界面上没有单独的合计输入框
+    if (key === 'specialAdditionalDeductionCents') {
+      const total = deductionTotalCents.value
+      if (total === null) {
+        toast.error('专项附加扣除请填写有效金额，最多两位小数')
+        return
+      }
+      components[key] = total
+      continue
+    }
+    const cents = parseComponentInput(key, componentsDraft.value[key])
     if (cents === null) {
       toast.error(`${label}请输入有效金额，最多两位小数`)
       return
@@ -477,7 +619,7 @@ function saveDraft() {
   savingDraft.value = true
   void (async () => {
     try {
-      const response = await savePayrollDraft(row.employeeId, month.value, components, row.version)
+      const response = await savePayrollDraft(row.employeeId, month.value, components, row.version, deductionItemsPayload.value)
       assertOk(response, '保存工资草稿失败')
       toast.success('工资草稿已保存')
       editingRow.value = null
@@ -524,6 +666,38 @@ async function submitAction() {
     showError(error)
   } finally {
     actionBusy.value = false
+  }
+}
+
+function openClear(target: 'month' | 'row', row?: PayrollStatementRow) {
+  clearTarget.value = target
+  clearRow.value = row ?? null
+}
+
+function closeClear() {
+  if (clearBusy.value) return
+  clearTarget.value = ''
+  clearRow.value = null
+}
+
+/** 真正执行清除：整月删当月全部已录入工资条，单人只删那一行。删完重新拉表，让行回到「未录入」。 */
+async function submitClear() {
+  const target = clearTarget.value
+  const row = clearRow.value
+  if (!target || (target === 'row' && !row)) return
+  clearBusy.value = true
+  try {
+    const response = target === 'month' ? await clearPayrollStatements(month.value) : await clearPayrollStatement(row!.employeeId, month.value)
+    assertOk(response, '清除工资条失败')
+    const deleted = response.data?.deleted ?? 0
+    toast.success(target === 'month' ? `已清除本月 ${deleted} 份工资条` : `已清除 ${row?.name ?? ''} 的工资条`)
+    clearTarget.value = ''
+    clearRow.value = null
+    await loadStatements()
+  } catch (error) {
+    showError(error)
+  } finally {
+    clearBusy.value = false
   }
 }
 
@@ -578,6 +752,11 @@ async function submitPayment() {
 // 收入、绩效、社保公积金等任何一项变化都会让 taxBreakdown 重算，这里把结果同步进个税输入框。
 // taxBreakdown 不依赖 incomeTaxCents，所以自动填值不会反过来触发本监听，不存在循环。
 watch(taxBreakdown, applyComputedTax)
+/** 「上月 / 当月」快捷切换：只改 month，加载与高亮都由 month 派生。 */
+function selectPreset(preset: string) {
+  month.value = preset === 'current' ? currentMonth : previousMonth
+}
+
 watch(month, () => {
   void loadStatements()
 })
@@ -605,6 +784,12 @@ onMounted(() => {
         class="h-9 flex-1 text-foreground"
         :disabled="loading || !!editingRow || actionBusy || paymentBusy"
       />
+      <Tabs :model-value="monthPreset" @update:model-value="selectPreset(String($event))">
+        <TabsList class="h-9">
+          <TabsTrigger value="previous" class="px-2 text-xs">上月</TabsTrigger>
+          <TabsTrigger value="current" class="px-2 text-xs">当月</TabsTrigger>
+        </TabsList>
+      </Tabs>
       <Drawer v-if="canEdit" v-model:open="mobileActionsOpen" direction="bottom">
         <DrawerTrigger as-child>
           <Button size="sm" variant="outline" :disabled="loading || !!editingRow || actionBusy || paymentBusy"><SlidersHorizontal class="mr-1.5 size-4" />操作</Button>
@@ -615,13 +800,28 @@ onMounted(() => {
             <Button class="h-10" variant="outline" :disabled="loading || !!editingRow || actionBusy || paymentBusy" @click="mobileActionsOpen = false; importOpen = true"><Upload class="mr-1.5 size-4" />导入工资表</Button>
             <Button class="h-10" variant="outline" :disabled="loading || !!editingRow || actionBusy || paymentBusy" @click="mobileActionsOpen = false; welfareOpen = true"><Gift class="mr-1.5 size-4" />批量福利</Button>
             <Button class="h-10" :disabled="loading || !!editingRow || actionBusy || paymentBusy || !publishableCount" @click="mobileActionsOpen = false; publishOpen = true"><Send class="mr-1.5 size-4" />批量发布<template v-if="publishableCount">（{{ publishableCount }}）</template></Button>
+            <Button v-if="canClear" class="h-10 text-destructive" variant="outline" :disabled="loading || !!editingRow || actionBusy || paymentBusy || clearBusy || !recordedCount" @click="mobileActionsOpen = false; openClear('month')"><Trash2 class="mr-1.5 size-4" />清除本月工资条</Button>
           </div>
         </DrawerContent>
       </Drawer>
     </div>
 
     <div v-if="!isMobile" class="flex flex-wrap items-center justify-between gap-3">
-      <h1 class="text-lg font-semibold">工资表</h1>
+      <div class="flex flex-wrap items-center gap-2">
+        <h1 class="text-lg font-semibold">工资表</h1>
+        <MonthPicker
+          v-model="month"
+          placeholder="选择工资月份"
+          class="h-9 w-40 text-foreground"
+          :disabled="loading || !!editingRow || actionBusy || paymentBusy"
+        />
+        <Tabs :model-value="monthPreset" @update:model-value="selectPreset(String($event))">
+          <TabsList class="h-9">
+            <TabsTrigger value="previous" class="px-2.5 text-xs">上月</TabsTrigger>
+            <TabsTrigger value="current" class="px-2.5 text-xs">当月</TabsTrigger>
+          </TabsList>
+        </Tabs>
+      </div>
       <div class="flex flex-wrap items-center gap-2">
         <template v-if="canEdit">
           <Button
@@ -648,15 +848,15 @@ onMounted(() => {
             ></Button
           >
         </template>
-        <div class="flex items-center gap-2 text-xs text-muted-foreground">
-          <span class="whitespace-nowrap">月份</span
-          ><MonthPicker
-            v-model="month"
-            placeholder="选择工资月份"
-            class="h-9 w-40 text-foreground"
-            :disabled="loading || !!editingRow || actionBusy || paymentBusy"
-          />
-        </div>
+        <Button
+          v-if="canClear"
+          size="sm"
+          variant="outline"
+          class="text-destructive"
+          :disabled="loading || !!editingRow || actionBusy || paymentBusy || clearBusy || !recordedCount"
+          @click="openClear('month')"
+          ><Trash2 class="mr-1.5 size-4" />清除</Button
+        >
       </div>
     </div>
 
@@ -701,10 +901,7 @@ onMounted(() => {
                 <Badge variant="outline" class="shrink-0" :class="ledgerSettled ? '' : 'text-amber-700 dark:text-amber-400'">{{ ledgerBadgeLabel }}</Badge>
                 <Badge variant="outline" class="shrink-0">{{ row.statementStatus === 'draft' && row.publishedTotals ? '已发布' : (statementLabels[row.statementStatus] ?? row.statementStatus) }}</Badge>
               </div>
-              <p class="mt-0.5 truncate text-xs text-muted-foreground">
-                {{ [row.employeeNo, row.phone, row.department].filter(Boolean).join(' · ') || '—'
-                }}<template v-if="row.revision > 0"> · 第{{ row.revision }}版</template>
-              </p>
+              <p v-if="row.department" class="mt-0.5 truncate text-xs text-muted-foreground">{{ row.department }}</p>
               <div class="mt-1.5 flex items-end justify-between gap-2">
                 <span class="text-xs text-muted-foreground">实发金额</span>
                 <span class="text-lg font-semibold tabular-nums" :class="row.standardDraft ? 'font-normal text-muted-foreground' : ''">{{ formatCents(statementTotals(row)?.netPayCents) }}</span>
@@ -722,6 +919,7 @@ onMounted(() => {
               <Button v-if="canEditStatement(row)" variant="outline" size="sm" class="h-9" :aria-label="`编辑工资条：${row.name}`" @click="openEditor(row)"><FileEdit class="size-4" />{{ row.statementStatus === 'missing' ? '录入' : '编辑' }}</Button>
               <Button v-if="canEdit && row.statementStatus === 'draft'" variant="outline" size="sm" class="h-9" :aria-label="`发布工资条：${row.name}`" @click="openAction('publish', row)"><Send class="size-4" />发布</Button>
               <Button v-if="canEdit && row.publishedTotals" variant="ghost" size="sm" class="h-9 text-muted-foreground" :aria-label="`撤回工资条：${row.name}`" @click="openAction('withdraw', row)"><RotateCcw class="size-4" />撤回</Button>
+              <Button v-if="canClear && row.statementStatus !== 'missing'" variant="ghost" size="sm" class="h-9 text-destructive hover:bg-destructive/10" :aria-label="`清除工资条：${row.name}`" @click="openClear('row', row)"><Trash2 class="size-4" />清除</Button>
             </div>
             <div v-if="expandedId === row.employeeId" class="space-y-3 border-t bg-muted/30 px-3 py-2">
               <div>
@@ -785,7 +983,7 @@ onMounted(() => {
 
       <div v-else class="overflow-x-auto rounded-md border bg-background">
         <TooltipProvider :delay-duration="300">
-          <Table :class="showPayrollPayments ? 'min-w-[1280px]' : 'min-w-[1000px]'">
+          <Table :class="showPayrollPayments ? 'min-w-[1360px]' : 'min-w-[1080px]'">
             <TableHeader
               ><TableRow
                 ><TableHead class="sticky left-0 z-10 w-48 bg-muted">员工</TableHead
@@ -795,7 +993,7 @@ onMounted(() => {
                 ><TableHead class="w-24 text-right">收入</TableHead><TableHead class="w-24 text-right">实发</TableHead
                 ><TableHead v-if="showPayrollPayments" class="w-24 text-right">已付</TableHead
                 ><TableHead v-if="showPayrollPayments" class="w-24 text-right">剩余</TableHead
-                ><TableHead class="w-72 text-right">操作</TableHead></TableRow
+                ><TableHead class="w-80 text-right">操作</TableHead></TableRow
               ></TableHeader
             >
             <TableBody>
@@ -819,10 +1017,7 @@ onMounted(() => {
                 <TableRow class="cursor-pointer" @click="toggleRow(row.employeeId)">
                   <TableCell class="sticky left-0 z-[1] bg-background"
                     ><div class="font-medium">{{ row.name }}</div>
-                    <div class="text-xs text-muted-foreground">
-                      {{ [row.employeeNo, row.phone, row.department].filter(Boolean).join(' · ')
-                      }}<template v-if="row.revision > 0"> · 第{{ row.revision }}版</template>
-                    </div></TableCell
+                    <div v-if="row.department" class="text-xs text-muted-foreground">{{ row.department }}</div></TableCell
                   >
                   <TableCell>
                     <Tooltip>
@@ -915,7 +1110,12 @@ onMounted(() => {
                     formatCents(row.remainingCents)
                   }}</TableCell>
                   <TableCell class="text-right"
-                    ><div class="flex items-center justify-end gap-0.5" @click.stop>
+                    ><!--
+                      这里必须用 inline-flex（宽度＝按钮总宽）而不是 flex（铺满整格）：
+                      外层的 @click.stop 是为了「点按钮不连带展开行」，但 flex 会把整列 320px 都吃掉，
+                      于是「操作」列右侧那片空白点了没反应（2026-10-17 反馈）。inline-flex 只挡住按钮本身，
+                      空白处照常冒泡到整行的 @click，点哪儿都能展开。
+                    --><div class="inline-flex items-center gap-0.5" @click.stop>
                       <Tooltip>
                         <TooltipTrigger as-child>
                           <Button
@@ -980,6 +1180,19 @@ onMounted(() => {
                         </TooltipTrigger>
                         <TooltipContent>撤回已发布工资条：员工看不到，改完可重新发布；需要填写原因</TooltipContent>
                       </Tooltip>
+                      <Tooltip v-if="canClear && row.statementStatus !== 'missing'">
+                        <TooltipTrigger as-child>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            class="h-8 gap-1 px-2 text-destructive hover:bg-destructive/10"
+                            :aria-label="`清除工资条：${row.name}`"
+                            @click="openClear('row', row)"
+                            ><Trash2 class="size-4" />清除</Button
+                          >
+                        </TooltipTrigger>
+                        <TooltipContent>清除该员工本月工资条：草稿、已发布版本与发放记录一并删除，删除后不可恢复</TooltipContent>
+                      </Tooltip>
                       <Tooltip v-if="showPayrollPayments && canEdit && row.publishedTotals && row.remainingCents > 0">
                         <TooltipTrigger as-child>
                           <Button
@@ -1029,6 +1242,7 @@ onMounted(() => {
                           :components="row.publishedComponents ?? row.components ?? row.standardDraft?.components"
                           :totals="row.publishedTotals ?? row.totals ?? row.standardDraft?.totals"
                           :published-at="row.publishedAt"
+                          :deduction-items="row.additionalDeductionItems"
                         />
                         <div
                           v-if="row.statementStatus === 'draft' && row.publishedTotals"
@@ -1201,6 +1415,48 @@ onMounted(() => {
               </label>
             </div>
           </section>
+
+          <!-- 专项附加扣除：按 6 个法定项目分项填，合计进个税、不进实发 -->
+          <section v-if="editingRow" class="space-y-2.5">
+            <h2 class="text-xs font-semibold">专项附加扣除</h2>
+            <p class="text-xs text-muted-foreground">
+              只减个税应纳税所得额，<span class="font-medium">不从实发工资里扣</span>。
+              项目与默认金额在「薪资设置」里勾选，这里按本月实际金额填（负数＝当期冲回）。
+            </p>
+            <p v-if="legacyDeductionCents" class="text-xs text-amber-700 dark:text-amber-400">
+              本月是按合计录入的旧数据（{{ formatCents(legacyDeductionCents) }}），下面填了分项就以分项合计为准。
+            </p>
+            <div v-if="visibleDeductionKeys.length" class="grid gap-x-5 gap-y-4 sm:grid-cols-2 lg:grid-cols-3">
+              <label v-for="key in visibleDeductionKeys" :key="key" class="space-y-1.5 text-xs text-muted-foreground">
+                <span>{{ additionalDeductionLabel(key) }}（元）</span>
+                <Input
+                  v-model="deductionDraft[key]"
+                  type="number"
+                  step="0.01"
+                  class="h-8 text-right tabular-nums"
+                  :class="String(deductionDraft[key] ?? '').trim() ? 'text-blue-600 dark:text-blue-400' : 'text-muted-foreground'"
+                  :aria-label="`${additionalDeductionLabel(key)}金额（元）`"
+                />
+              </label>
+            </div>
+            <!-- 补充入口只有这一处（合计行右侧那个按钮已去掉）：有勾选项时换成一句「还要补其他项目？」，入口一直在 -->
+            <p v-if="hiddenDeductionKeys.length" class="text-xs text-muted-foreground">
+              <template v-if="visibleDeductionKeys.length">还要补其他项目？</template>
+              <template v-else>该员工在「薪资设置」里还没有勾选专项附加扣除项目，可临时补充：</template>
+              <button type="button" :class="extraDeductionTriggerClass" @click="extraDeductionOpen = !extraDeductionOpen">
+                {{ extraDeductionOpen ? '收起其他项目' : '＋补充其他项目' }}
+              </button>
+            </p>
+            <p class="text-xs text-muted-foreground">
+              合计
+              <span class="ml-1 font-medium tabular-nums text-foreground">{{ deductionTotalCents === null ? '—' : formatCents(deductionTotalCents) }}</span>
+            </p>
+            <div v-if="extraDeductionOpen && hiddenDeductionKeys.length" class="flex flex-wrap gap-1.5">
+              <Button v-for="key in hiddenDeductionKeys" :key="key" type="button" size="sm" variant="outline" class="h-7 px-2 text-xs" @click="addExtraDeduction(key)">
+                ＋{{ additionalDeductionLabel(key) }}
+              </Button>
+            </div>
+          </section>
         </div>
         <DialogFooter
           ><Button v-if="editingRow?.standard" variant="outline" :disabled="savingDraft" @click="applyStandard"
@@ -1254,6 +1510,53 @@ onMounted(() => {
             >{{
               actionBusy ? '处理中…' : actionType === 'withdraw' ? '确认撤回' : forcePublish ? '强制发布' : '确认发布'
             }}</Button
+          ></AlertDialogFooter
+        >
+      </AlertDialogContent>
+    </AlertDialog>
+
+    <!-- 清除是不可逆删除：先把「会删掉什么」逐条摆出来，再让人点红色按钮 -->
+    <AlertDialog
+      :open="!!clearTarget"
+      @update:open="
+        (value) => {
+          if (!value) closeClear()
+        }
+      "
+    >
+      <AlertDialogContent>
+        <AlertDialogHeader
+          ><AlertDialogTitle>{{
+            clearTarget === 'row' ? `清除 ${clearRow?.name ?? ''} 的工资条` : '清除本月工资条'
+          }}</AlertDialogTitle
+          ><AlertDialogDescription>{{
+            clearTarget === 'row' ? `${month} · 本月这一条工资条` : `${month} · 本月已录入的 ${clearImpact.count} 人`
+          }}</AlertDialogDescription></AlertDialogHeader
+        >
+        <div class="space-y-1 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs">
+          <p class="font-medium text-destructive">
+            将删除 {{ clearImpact.count }} 份工资条<template v-if="clearImpact.published"
+              >，其中 {{ clearImpact.published }} 份已发布</template
+            >
+          </p>
+          <p v-if="clearImpact.netPayCents" class="text-muted-foreground">
+            合计实发金额 {{ formatCents(clearImpact.netPayCents) }}
+          </p>
+          <p v-if="clearImpact.payments" class="text-muted-foreground">
+            含 {{ clearImpact.payments }} 条发放/退款登记，一并删除
+          </p>
+          <p class="text-muted-foreground">
+            草稿、已发布版本、撤回与未结账发布留痕都会删掉<template v-if="clearImpact.published"
+              >，员工在「我的工资条」里也看不到</template
+            ><template v-if="ledgerSettled">；当月考勤已结账，需要重新录入并发布</template>。
+          </p>
+          <p class="font-medium">删除后不可恢复。</p>
+        </div>
+        <AlertDialogFooter
+          ><AlertDialogCancel :disabled="clearBusy" @click="closeClear">取消</AlertDialogCancel
+          ><Button variant="destructive" :disabled="clearBusy" @click="submitClear">{{
+            clearBusy ? '清除中…' : '确认清除'
+          }}</Button
           ></AlertDialogFooter
         >
       </AlertDialogContent>

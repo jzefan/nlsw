@@ -64,6 +64,9 @@ module.exports = {
   serveFrontend: process.env.SERVE_FRONTEND === "true",
   enablePublicBasket: process.env.ENABLE_PUBLIC_BASKET === "true",
   enableAttendance: process.env.ENABLE_ATTENDANCE === "true",
+  // 考勤台账的「确认状态」：默认关闭（不展示确认状态、不能确认实到）。
+  // 需要按行确认实到并冻结月台账时，在 .env 里设置 ENABLE_ATTENDANCE_LEDGER_CONFIRMATION=true。
+  ledgerConfirmation: process.env.ENABLE_ATTENDANCE_LEDGER_CONFIRMATION === "true",
   enableSeal: process.env.ENABLE_SEAL === "true",
 
   // MinIO 配置

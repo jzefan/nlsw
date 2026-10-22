@@ -5,6 +5,7 @@ export const attendanceKindLabels: Record<AttendanceRequestKind, string> = {
   leave: '请假',
   overtime: '加班',
   fieldwork: '出差',
+  outing: '外勤',
   appeal: '考勤申述',
 }
 

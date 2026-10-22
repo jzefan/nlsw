@@ -1,3 +1,5 @@
+const { validateAdditionalDeductionItems } = require('./payroll-additional-deduction');
+
 const COMPONENT_KEYS = Object.freeze([
   'basicPayCents',
   'performancePayCents',
@@ -15,8 +17,19 @@ const COMPONENT_KEYS = Object.freeze([
   'sickLeaveDeductionCents',
   'personalLeaveDeductionCents',
   'absenceDeductionCents',
+  'specialAdditionalDeductionCents',
   'incomeTaxCents',
 ]);
+
+/**
+ * 专项附加扣除（子女教育、住房贷款利息、赡养老人、3 岁以下婴幼儿照护等）。
+ * **只减个税应纳税所得额，不从实发工资里扣**：它不进下面任何一个合计分组，
+ * 所以 `payableBeforePersonalDeductionsCents` / `netPayCents` 都不受影响。
+ * 个税按「累计预扣预缴法」在 front_end/src/utils/income-tax.ts 里算，本文件只管存取与校验。
+ *
+ * 允许负数：填负数表示当期冲回多计的扣除，效果是抬高应纳税所得额、多扣一点税。
+ */
+const COMPONENT_SIGNED_KEYS = Object.freeze(['specialAdditionalDeductionCents']);
 
 const INCOME_KEYS = Object.freeze([
   'basicPayCents', 'performancePayCents', 'positionPayCents', 'seniorityPayCents',
@@ -41,8 +54,11 @@ function validatePayrollComponents(input) {
   const components = {};
   for (const key of COMPONENT_KEYS) {
     const value = input[key] ?? 0;
-    if (!Number.isSafeInteger(value) || value < 0 || value > 100_000_000_00) {
-      return { ok: false, error: `${key} 必须是 0 至 1 亿元之间的整数分金额` };
+    // 有符号项（专项附加扣除）允许负数，其余录入项一律不能为负
+    const signed = COMPONENT_SIGNED_KEYS.includes(key);
+    const outOfRange = signed ? Math.abs(value) > 100_000_000_00 : value < 0 || value > 100_000_000_00;
+    if (!Number.isSafeInteger(value) || outOfRange) {
+      return { ok: false, error: signed ? `${key} 必须是 ±1 亿元之间的整数分金额` : `${key} 必须是 0 至 1 亿元之间的整数分金额` };
     }
     components[key] = value;
   }
@@ -249,6 +265,10 @@ function validatePayrollStandard(input, scheme) {
     if (Math.abs(rounded - value) > 1e-9) return { ok: false, error: `${key} 最多两位小数` };
     standard[key] = rounded;
   }
+  // 专项附加扣除：勾选了哪些项目 + 每项常用金额（工资条录入时带出）
+  const deductions = validateAdditionalDeductionItems(input.additionalDeductions);
+  if (!deductions.ok) return { ok: false, error: deductions.error };
+  standard.additionalDeductions = deductions.items;
   const aligned = withContributionSchemeRates(standard, scheme);
   const contributions = computeStandardContributions(aligned, scheme);
   if (!Object.values(contributions).every(Number.isSafeInteger)) return { ok: false, error: '社保公积金金额超出可计算范围' };
@@ -257,6 +277,7 @@ function validatePayrollStandard(input, scheme) {
 
 module.exports = {
   COMPONENT_KEYS,
+  COMPONENT_SIGNED_KEYS,
   STANDARD_MONEY_KEYS,
   STANDARD_BASE_KEYS,
   STANDARD_RATE_KEYS,

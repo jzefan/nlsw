@@ -36,6 +36,35 @@ test('payroll amounts must be nonnegative integer cents and net cannot be negati
   assert.equal(validatePayrollComponents({ ...values, basicPayCents: 100, incomeTaxCents: 101 }).ok, false);
 });
 
+test('专项附加扣除是唯一允许负数的一项，且不进任何合计', () => {
+  const values = Object.assign(Object.fromEntries(COMPONENT_KEYS.map(key => [key, 0])), {
+    basicPayCents: 500_000,
+    employeeSocialInsuranceCents: 15_000,
+    incomeTaxCents: 3_000,
+  });
+  const totals = {
+    incomeSubtotalCents: 500_000,
+    employerContributionCents: 0,
+    totalCompensationCents: 500_000,
+    attendanceDeductionCents: 0,
+    payableBeforePersonalDeductionsCents: 500_000,
+    netPayCents: 482_000,
+  };
+
+  for (const deduction of [200_000, -200_000, 0]) {
+    const result = validatePayrollComponents({ ...values, specialAdditionalDeductionCents: deduction });
+    assert.equal(result.ok, true, `${deduction} 分应被接受`);
+    assert.equal(result.components.specialAdditionalDeductionCents, deduction);
+    // 它只减个税应纳税所得额（在 front_end/src/utils/income-tax.ts 里算），不进合计、不影响实发
+    assert.deepEqual(result.totals, totals, `${deduction} 分不应改变任何合计`);
+  }
+
+  assert.equal(validatePayrollComponents({ ...values, specialAdditionalDeductionCents: 1.5 }).ok, false);
+  assert.equal(validatePayrollComponents({ ...values, specialAdditionalDeductionCents: 100_000_000_01 }).ok, false);
+  assert.equal(validatePayrollComponents({ ...values, specialAdditionalDeductionCents: -100_000_000_01 }).ok, false);
+  assert.equal(validatePayrollComponents({ ...values, specialAdditionalDeductionCents: -100_000_000_00 }).ok, true);
+});
+
 test('payroll standard turns bases and the tenant scheme into contribution cents', () => {
   const { validatePayrollStandard, computeStandardContributions, DEFAULT_CONTRIBUTION_SCHEME } = require('../utils/payroll-calculations');
   const result = validatePayrollStandard({

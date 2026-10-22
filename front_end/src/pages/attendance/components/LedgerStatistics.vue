@@ -51,9 +51,10 @@ const requestValue = computed(() => period.value === 'month' ? month.value : Str
 let requestId = 0
 
 // 加班不区分调休 / 加班费，只统计一个「已批加班」口径
+// 加班不区分调休 / 加班费，只统计一个「已批加班」口径；外勤只做统计，不进实到也不抵扣应出勤
 const summaryFields = [
   ['expectedMinutes', '应出勤'], ['actualMinutes', '实到'], ['overtimeApprovedMinutes', '已批加班'],
-  ['fieldworkApprovedMinutes', '已批出差'],
+  ['fieldworkApprovedMinutes', '已批出差'], ['outingApprovedMinutes', '已批外勤'],
 ] as const
 
 function formatMinutes(value: unknown) {
@@ -181,7 +182,7 @@ onMounted(load)
     <template v-else-if="stats">
       <section class="space-y-3">
         <h2 class="text-sm font-semibold">汇总 <span class="ml-1 font-normal text-muted-foreground">{{ stats.value }}</span></h2>
-        <div class="grid grid-cols-2 gap-x-5 gap-y-3 border-y py-3 sm:grid-cols-3 lg:grid-cols-6">
+        <div class="grid grid-cols-2 gap-x-5 gap-y-3 border-y py-3 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-8">
           <div v-for="[key, label] in summaryFields" :key="key"><div class="text-xs text-muted-foreground">{{ label }}</div><div class="mt-1 text-sm font-medium tabular-nums">{{ formatMinutes(stats.totals[key]) }}</div></div>
           <div><div class="text-xs text-muted-foreground">请假</div><div class="mt-1 text-sm font-medium tabular-nums">{{ formatMinutes(leaveTotal(stats.totals.leaveMinutesByType)) }}</div></div>
           <div><div class="text-xs text-muted-foreground">{{ loadedPeriod === 'year' ? '待确认人月' : '待确认人数' }}</div><div class="mt-1 text-sm font-medium tabular-nums">{{ stats.totals.pendingCount ?? '—' }}</div></div>
@@ -197,13 +198,13 @@ onMounted(load)
       </details>
       <div v-if="!isMobile" class="overflow-x-auto rounded-md border bg-background">
         <Table class="min-w-[760px]">
-          <TableHeader><TableRow><TableHead>月份</TableHead><TableHead>台账</TableHead><TableHead class="text-right">应出勤</TableHead><TableHead class="text-right">请假</TableHead><TableHead class="text-right">已批加班</TableHead><TableHead class="text-right">已批出差</TableHead><TableHead class="text-right">实到</TableHead><TableHead class="text-right">待确认</TableHead></TableRow></TableHeader>
+          <TableHeader><TableRow><TableHead>月份</TableHead><TableHead>台账</TableHead><TableHead class="text-right">应出勤</TableHead><TableHead class="text-right">请假</TableHead><TableHead class="text-right">已批加班</TableHead><TableHead class="text-right">已批出差</TableHead><TableHead class="text-right">已批外勤</TableHead><TableHead class="text-right">实到</TableHead><TableHead class="text-right">待确认</TableHead></TableRow></TableHeader>
           <TableBody>
             <TableRow v-for="row in stats.byMonth" :key="row.month">
               <TableCell class="font-medium tabular-nums">{{ row.month }}</TableCell><TableCell><Badge variant="outline">{{ statusLabel(row.status) }}</Badge></TableCell>
-              <TableCell class="text-right tabular-nums">{{ formatMinutes(row.totals.expectedMinutes) }}</TableCell><TableCell class="text-right tabular-nums">{{ formatMinutes(leaveTotal(row.totals.leaveMinutesByType)) }}</TableCell><TableCell class="text-right tabular-nums">{{ formatMinutes(row.totals.overtimeApprovedMinutes) }}</TableCell><TableCell class="text-right tabular-nums">{{ formatMinutes(row.totals.fieldworkApprovedMinutes) }}</TableCell><TableCell class="text-right tabular-nums">{{ formatMinutes(row.totals.actualMinutes) }}</TableCell><TableCell class="text-right tabular-nums">{{ row.totals.pendingCount ?? '—' }}</TableCell>
+              <TableCell class="text-right tabular-nums">{{ formatMinutes(row.totals.expectedMinutes) }}</TableCell><TableCell class="text-right tabular-nums">{{ formatMinutes(leaveTotal(row.totals.leaveMinutesByType)) }}</TableCell><TableCell class="text-right tabular-nums">{{ formatMinutes(row.totals.overtimeApprovedMinutes) }}</TableCell><TableCell class="text-right tabular-nums">{{ formatMinutes(row.totals.fieldworkApprovedMinutes) }}</TableCell><TableCell class="text-right tabular-nums">{{ formatMinutes(row.totals.outingApprovedMinutes) }}</TableCell><TableCell class="text-right tabular-nums">{{ formatMinutes(row.totals.actualMinutes) }}</TableCell><TableCell class="text-right tabular-nums">{{ row.totals.pendingCount ?? '—' }}</TableCell>
             </TableRow>
-            <TableRow v-if="!stats.byMonth.length"><TableCell colspan="8" class="h-16 text-center text-muted-foreground">所选期间暂无考勤统计</TableCell></TableRow>
+            <TableRow v-if="!stats.byMonth.length"><TableCell colspan="9" class="h-16 text-center text-muted-foreground">所选期间暂无考勤统计</TableCell></TableRow>
           </TableBody>
         </Table>
       </div>
@@ -221,12 +222,13 @@ onMounted(load)
             <div><div class="text-xs text-muted-foreground">请假</div><div class="mt-0.5 text-sm font-medium tabular-nums">{{ formatMinutes(leaveTotal(row.totals.leaveMinutesByType)) }}</div></div>
             <div><div class="text-xs text-muted-foreground">已批加班</div><div class="mt-0.5 text-sm font-medium tabular-nums">{{ formatMinutes(row.totals.overtimeApprovedMinutes) }}</div></div>
             <div><div class="text-xs text-muted-foreground">已批出差</div><div class="mt-0.5 text-sm font-medium tabular-nums">{{ formatMinutes(row.totals.fieldworkApprovedMinutes) }}</div></div>
+            <div><div class="text-xs text-muted-foreground">已批外勤</div><div class="mt-0.5 text-sm font-medium tabular-nums">{{ formatMinutes(row.totals.outingApprovedMinutes) }}</div></div>
             <div><div class="text-xs text-muted-foreground">待确认</div><div class="mt-0.5 text-sm font-medium tabular-nums">{{ row.totals.pendingCount ?? '—' }}</div></div>
           </div>
         </div>
         <p v-if="!stats.byMonth.length" class="rounded-md border py-10 text-center text-sm text-muted-foreground">所选期间暂无考勤统计</p>
       </div>
-      <p class="text-xs text-muted-foreground">已批加班与出差代表审批通过时长，不等同于实际完成；实到仅来自人工确认。</p>
+      <p class="text-xs text-muted-foreground">已批加班、出差与外勤代表审批通过时长，不等同于实际完成；外勤只做统计，不抵扣应出勤也不影响实到。</p>
     </template>
     <div v-else class="rounded-md border py-16 text-center text-sm text-muted-foreground">暂无统计数据</div>
   </div>

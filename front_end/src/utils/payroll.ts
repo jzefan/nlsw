@@ -3,7 +3,9 @@ import type { PayrollContributionScheme, PayrollStandard } from '@/services/api/
 
 export function formatCents(amount: number | null | undefined) {
   if (typeof amount !== 'number' || !Number.isFinite(amount)) return '—'
-  return `¥${(amount / 100).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+  // 负号提到 ¥ 前面（¥-100.00 → -¥100.00）：专项附加扣除这类允许为负的金额读起来才顺
+  const sign = amount < 0 ? '-' : ''
+  return `${sign}¥${(Math.abs(amount) / 100).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
 }
 
 export function centsToYuanInput(amount: number | null | undefined) {
@@ -103,9 +105,31 @@ export function parseYuanToCents(value: string | number | null | undefined): num
   return Number.isSafeInteger(cents) ? cents : null
 }
 
+/**
+ * 与 parseYuanToCents 同口径，但**允许负号**：只有专项附加扣除用得上
+ * （填负数表示当期冲回多计的扣除）。返回 -0 也算 0。
+ */
+export function parseSignedYuanToCents(value: string | number | null | undefined): number | null {
+  const text = inputText(value)
+  const negative = text.startsWith('-')
+  const cents = parseYuanToCents(negative ? text.slice(1) : text)
+  if (cents === null) return null
+  return negative ? -cents : cents
+}
+
 export function getBeijingMonth() {
   const parts = new Intl.DateTimeFormat('en', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit' }).formatToParts(new Date())
   return `${parts.find(part => part.type === 'year')?.value ?? '2026'}-${parts.find(part => part.type === 'month')?.value ?? '01'}`
+}
+
+/** 把 YYYY-MM 前后挪 n 个月（n 可为负）；格式不对时原样返回。 */
+export function shiftMonth(value: string, offset: number) {
+  const match = /^(\d{4})-(\d{2})$/.exec(value)
+  if (!match) return value
+  const index = Number(match[1]) * 12 + (Number(match[2]) - 1) + offset
+  const year = Math.floor(index / 12)
+  const month = (((index % 12) + 12) % 12) + 1
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}`
 }
 
 export function getBeijingYear() {
@@ -131,6 +155,15 @@ export function canViewCompanyPayroll(user: PayrollRoleHolder | null | undefined
 
 /** 只有财务可以录入、发布、撤回工资条并登记收退款。 */
 export function canEditPayroll(user: PayrollRoleHolder | null | undefined) {
+  return payrollRolesOf(user).includes('finance')
+}
+
+/**
+ * 清除工资条（不可逆的批量删除）只给薪资角色「财务」。
+ * 与 canEditPayroll 目前口径相同，但**刻意独立成一个函数**：以后要放宽录入权限时，
+ * 别顺手把清除也放宽 —— 公司主账号、总经理、董事长一律不给这个入口。
+ */
+export function canClearPayroll(user: PayrollRoleHolder | null | undefined) {
   return payrollRolesOf(user).includes('finance')
 }
 

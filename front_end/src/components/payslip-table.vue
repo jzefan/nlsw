@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 
-import { payslipColumns } from '@/constants/payroll-fields'
-import type { PayrollComponents, PayrollTotals } from '@/services/api/payroll.api'
+import { additionalDeductionLabel, payslipColumns } from '@/constants/payroll-fields'
+import type { PayrollAdditionalDeductionItem, PayrollComponents, PayrollTotals } from '@/services/api/payroll.api'
 import { Button } from '@/components/ui/button'
 import PayslipReceipt from '@/components/payslip-receipt.vue'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
@@ -18,7 +18,15 @@ const props = withDefaults(defineProps<{
   totals?: PayrollTotals | null
   /** 发布日期（有效版本的发布时间）；不传就不显示这一项 */
   publishedAt?: string | null
+  /** 专项附加扣除的分项：有就在「按行列」里补一行明细，合计仍是工资条上那一行 */
+  deductionItems?: PayrollAdditionalDeductionItem[] | null
 }>(), { index: 1, month: null, components: null, totals: null })
+
+/** 专项附加扣除明细文案：「子女教育 ¥2,000.00 · 赡养老人 ¥1,500.00」。 */
+const deductionDetail = computed(() => (props.deductionItems ?? [])
+  .filter(item => item && item.amountCents)
+  .map(item => `${additionalDeductionLabel(item.key)} ${formatCents(item.amountCents)}`)
+  .join(' · '))
 
 /** 默认按行列逐项列出，避免默认铺开成需要横向滚动的一整行；一行展示与工资小票作为可选查看方式保留。 */
 const view = ref<'list' | 'table' | 'receipt'>('list')
@@ -85,14 +93,21 @@ function columnLabel(column: (typeof payslipColumns)[number]) {
     />
 
     <div v-else-if="view === 'list'" class="grid gap-x-8 sm:grid-cols-2 xl:grid-cols-3">
-      <div v-for="column in payslipColumns" :key="column.key" class="flex items-baseline justify-between gap-3 border-b border-border/40 py-1.5">
-        <span class="text-xs text-muted-foreground">{{ columnLabel(column) }}</span>
-        <span class="text-sm font-medium tabular-nums">{{ formatCents(cellValue(column)) }}</span>
+      <div v-for="column in payslipColumns" :key="column.key" class="border-b border-border/40 py-1.5">
+        <div class="flex items-baseline justify-between gap-3">
+          <span class="text-xs text-muted-foreground">{{ columnLabel(column) }}</span>
+          <span class="text-sm font-medium tabular-nums">{{ formatCents(cellValue(column)) }}</span>
+        </div>
+        <!-- 专项附加扣除：合计为主，分项在这行下面小字列出（没有分项但合计有值＝导入/旧数据按合计录入） -->
+        <div v-if="column.key === 'specialAdditionalDeductionCents'" class="mt-0.5 text-[11px] text-muted-foreground">
+          <template v-if="deductionDetail">{{ deductionDetail }}</template>
+          <template v-else-if="cellValue(column)">（按合计录入，未分项）</template>
+        </div>
       </div>
     </div>
 
     <div v-else class="overflow-x-auto">
-      <Table class="min-w-[1680px]">
+      <Table class="min-w-[1760px]">
         <TableHeader>
           <TableRow>
             <TableHead rowspan="2" class="w-14 text-center">序号</TableHead>

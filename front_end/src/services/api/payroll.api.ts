@@ -20,6 +20,12 @@ export interface PayrollComponents {
   sickLeaveDeductionCents: number
   personalLeaveDeductionCents: number
   absenceDeductionCents: number
+  /**
+   * 专项附加扣除（子女教育、住房贷款利息、赡养老人等）。**只减个税应纳税所得额，不从实发里扣**：
+   * 它不进任何一个合计分组，所以「合计应发」与「实发金额」都不受它影响。
+   * 允许负数（当期冲回多计的扣除），录入与导入都按有符号口径解析。
+   */
+  specialAdditionalDeductionCents: number
   incomeTaxCents: number
 }
 
@@ -59,6 +65,11 @@ export interface PayrollStandard {
   personalHousingFundRatePercent: number
   /** 由基数 × 比例算出的四项金额，服务端与前端算法一致 */
   contributions: Pick<PayrollComponents, 'employerSocialInsuranceCents' | 'employeeSocialInsuranceCents' | 'employerHousingFundCents' | 'employeeHousingFundCents'>
+  /**
+   * 专项附加扣除：该员工适用哪几个法定项目 + 每项的常用金额。
+   * 工资条录入时按这份带出，本月实际金额可以在工资条里改。
+   */
+  additionalDeductions: PayrollAdditionalDeductionItem[]
   version: number
   updatedAt: string | null
 }
@@ -130,6 +141,16 @@ export interface PayrollWelfareItem {
   amountCents: number
 }
 
+/**
+ * 专项附加扣除里的一条：一个法定项目一笔（子女教育 / 继续教育 / 住房贷款利息 / 住房租金 /
+ * 赡养老人 / 3岁以下婴幼儿照护），金额合计等于 components.specialAdditionalDeductionCents。
+ * 金额**允许负数**（当期冲回多计的扣除）。
+ */
+export interface PayrollAdditionalDeductionItem {
+  key: string
+  amountCents: number
+}
+
 export interface PayrollStatementRow {
   employeeId: string
   employeeNo: string
@@ -144,6 +165,8 @@ export interface PayrollStatementRow {
   totals: PayrollTotals | null
   /** 当前有效金额里的节日福利明细（与 components.welfareCents 合计一致） */
   welfareItems?: PayrollWelfareItem[]
+  /** 当前有效金额里的专项附加扣除分项（与 components.specialAdditionalDeductionCents 合计一致） */
+  additionalDeductionItems?: PayrollAdditionalDeductionItem[]
   publishedComponents: PayrollComponents | null
   publishedTotals: PayrollTotals | null
   /** 该员工的薪资标准，用于录入弹窗预填 */
@@ -209,6 +232,8 @@ export interface PayrollTaxBasisMonth {
   incomeCents: number
   /** 当月个人社保 + 个人公积金。 */
   specialDeductionCents: number
+  /** 当月专项附加扣除（可为负）。 */
+  additionalDeductionCents: number
   /** 当月已录入的个人所得税。 */
   incomeTaxCents: number
 }
@@ -223,6 +248,8 @@ export interface PayrollTaxBasis {
   serviceMonths: number
   cumulativeIncomeCents: number
   cumulativeSpecialDeductionCents: number
+  /** 累计专项附加扣除（往月，含负数冲回）；预算本月个税时还要再加上本月填的数。 */
+  cumulativeAdditionalDeductionCents: number
   cumulativeWithheldTaxCents: number
   months: PayrollTaxBasisMonth[]
 }
@@ -290,7 +317,7 @@ export interface MyPayroll {
 /** 单次导入或批量发布最多处理 500 人，与后端 MAX_BATCH_ROWS 一致。 */
 export const payrollBatchLimit = 500
 
-/** 导入时每行只提交「员工 + 16 项录入金额」；计算列（工资总额/合计应发/实发金额）由后端按录入项重算。 */
+/** 导入时每行只提交「员工 + 17 项录入金额」；计算列（工资总额/合计应发/实发金额）由后端按录入项重算。 */
 export interface PayrollImportInput {
   employeeId: string
   components: PayrollComponents
@@ -382,8 +409,18 @@ export async function getPayrollTaxBasis(employeeId: string, month: string) {
   return response.data
 }
 
-export async function savePayrollDraft(employeeId: string, month: string, components: PayrollComponents, version: number) {
-  const response = await axiosInstance.post<ApiResponse<PayrollStatementRow>>(`/attendance/payroll/statements/${encodeURIComponent(employeeId)}/${encodeURIComponent(month)}/draft`, { components, version })
+/**
+ * 保存工资草稿。`deductionItems` 是专项附加扣除的分项；后端有分项时以**分项合计**为准
+ * （个税只认合计），传空数组表示这次没有分项（Excel 导入 / 只有合计的旧数据）。
+ */
+export async function savePayrollDraft(
+  employeeId: string,
+  month: string,
+  components: PayrollComponents,
+  version: number,
+  deductionItems: PayrollAdditionalDeductionItem[] = [],
+) {
+  const response = await axiosInstance.post<ApiResponse<PayrollStatementRow>>(`/attendance/payroll/statements/${encodeURIComponent(employeeId)}/${encodeURIComponent(month)}/draft`, { components, version, items: deductionItems })
   return response.data
 }
 
@@ -430,6 +467,30 @@ export async function importPayrollDrafts(month: string, rows: PayrollImportInpu
 /** 批量发布当月待发布草稿：一次抢月度锁、一次校验考勤结账，逐人独立发布。 */
 export async function publishPayrollStatements(month: string, employeeIds: string[], force = false) {
   const response = await axiosInstance.post<ApiResponse<PayrollPublishSummary>>(`/attendance/payroll/publish-batch/${encodeURIComponent(month)}`, { employeeIds, force })
+  return response.data
+}
+
+/**
+ * 清除工资条的结果：删掉的条数、其中已发布过的份数、连带删掉的发放/退款登记条数。
+ * 用于清除后的提示，让操作人知道到底清掉了什么。
+ */
+export interface PayrollClearSummary {
+  month: string
+  employeeId?: string
+  deleted: number
+  published: number
+  payments: number
+}
+
+/** 清除某个员工当月工资条：草稿、已发布版本、撤回留痕与发放登记一并删除，不可恢复。仅薪资角色「财务」。 */
+export async function clearPayrollStatement(employeeId: string, month: string) {
+  const response = await axiosInstance.post<ApiResponse<PayrollClearSummary>>(`/attendance/payroll/statements/${encodeURIComponent(employeeId)}/${encodeURIComponent(month)}/clear`)
+  return response.data
+}
+
+/** 清除当月全部已录入的工资条（硬删，不可恢复）：当月回到「未录入」，员工端也看不到。仅薪资角色「财务」。 */
+export async function clearPayrollStatements(month: string) {
+  const response = await axiosInstance.post<ApiResponse<PayrollClearSummary>>(`/attendance/payroll/clear-batch/${encodeURIComponent(month)}`)
   return response.data
 }
 

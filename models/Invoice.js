@@ -23,6 +23,9 @@ var invoiceSchema = new Schema({
   ship_name: String,             // 发货名称/单位
   ship_customer: String,        // 发货单位/客户
   report_title: String,         // 运单报告抬头
+  ship_phone: String,           // 发货单位电话（仅本运单，不改数据字典）
+  ship_to_phone: String,        // 目的地电话（仅本运单）
+  ship_to_contact: String,      // 目的地联系人（仅本运单）
   ship_date: Date,  // 发货日期
   ship_to: String,  // 发货目的地
   ship_from: String,

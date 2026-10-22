@@ -12,6 +12,11 @@ const {
 } = require('../../utils/payroll-calculations');
 const { WELFARE_HOLIDAY_OPTIONS, WELFARE_HOLIDAY_LABELS, validateWelfareEntry, applyWelfareEntry, sumWelfareItems } = require('../../utils/payroll-welfare');
 const { filterRealEmployees, isTestAccount } = require('../../utils/test-account');
+const {
+  ADDITIONAL_DEDUCTION_LABELS,
+  validateAdditionalDeductionItems,
+  sumAdditionalDeductionItems,
+} = require('../../utils/payroll-additional-deduction');
 const { buildPersonLabels } = require('../../utils/person-label');
 const { isChairmanTitle, isGeneralManagerTitle, isFullPrivilegeUser } = require('../../utils/user-title');
 
@@ -91,6 +96,8 @@ function serializeStandard(standard, scheme) {
   if (!data) return null;
   const result = {};
   for (const key of [...STANDARD_MONEY_KEYS, ...STANDARD_BASE_KEYS, ...STANDARD_RATE_KEYS]) result[key] = data[key] ?? 0;
+  // 专项附加扣除：勾选了哪些项目 + 每项常用金额（工资条录入时带出）
+  result.additionalDeductions = normalizeAdditionalDeductionItems(data.additionalDeductions);
   result.version = data.version || 0;
   result.updatedAt = data.updatedAt || null;
   // 社保比例以租户五险方案为准（库里可能还是历史值），对齐后再算金额，保证回给前端的数据自洽
@@ -116,6 +123,8 @@ function standardDraft(standard, scheme) {
   components.employeeSocialInsuranceCents = contributions.employeeSocialInsuranceCents;
   components.employerHousingFundCents = contributions.employerHousingFundCents;
   components.employeeHousingFundCents = contributions.employeeHousingFundCents;
+  // 专项附加扣除的预估只放合计（预估行不展示分项），录入弹窗里的分项来自标准本身
+  components.specialAdditionalDeductionCents = sumAdditionalDeductionItems(standard.additionalDeductions);
   const validated = validatePayrollComponents(components);
   return validated.ok ? { components: validated.components, totals: validated.totals } : null;
 }
@@ -151,6 +160,18 @@ function normalizeWelfareItems(items, components) {
   if (diff === 0) return list;
   if (diff > 0) return [...list, { holiday: 'other', holidayLabel: '福利（手工调整）', amountCents: diff }];
   return list;
+}
+
+/**
+ * 专项附加扣除分项的下发口径：只留合法项目与整数金额，按清单顺序输出。
+ * **不造占位明细**（不像节日福利那样补一条「历史录入」）：分项就是要显示具体是哪个法定项目，
+ * 编不出来。旧数据/Excel 导入只有合计没有分项时，这里返回空数组，界面按「未分项」提示。
+ */
+function normalizeAdditionalDeductionItems(items) {
+  return (Array.isArray(items) ? items : [])
+    .filter(item => item && ADDITIONAL_DEDUCTION_LABELS[item.key] !== undefined && Number.isSafeInteger(item.amountCents))
+    .map(item => ({ key: item.key, amountCents: item.amountCents }))
+    .sort((first, second) => Object.keys(ADDITIONAL_DEDUCTION_LABELS).indexOf(first.key) - Object.keys(ADDITIONAL_DEDUCTION_LABELS).indexOf(second.key));
 }
 
 function paymentSums(payments = []) {
@@ -199,6 +220,18 @@ function isSafeProofUrl(value) {
   }
 }
 
+/**
+ * 给老工资条补齐新增字段：加「专项附加扣除」之前存下的记录里没有这个键，
+ * 直接读出来是 undefined，工资条上会显示成「—」（本仓里「—」的语义是「取不到数」）。
+ * 这里按 0 补全；没有明细的月份照旧返回 null，保持「未录入」语义。
+ */
+function fillComponentDefaults(components) {
+  if (!components) return null;
+  const filled = {};
+  for (const key of COMPONENT_KEYS) filled[key] = components[key] ?? 0;
+  return filled;
+}
+
 async function serializeStatement(statement, actorNames) {
   const data = asObject(statement);
   const published = latestPublished(data);
@@ -208,11 +241,11 @@ async function serializeStatement(statement, actorNames) {
   let totals = null;
   if (data.draft?.components) {
     statementStatus = 'draft';
-    components = data.draft.components;
+    components = fillComponentDefaults(data.draft.components);
     totals = data.draft.totals;
   } else if (published) {
     statementStatus = 'published';
-    components = published.components;
+    components = fillComponentDefaults(published.components);
     totals = published.totals;
   } else if ((data.events || []).some(event => event.action === 'withdrawn')) {
     statementStatus = 'withdrawn';
@@ -221,6 +254,8 @@ async function serializeStatement(statement, actorNames) {
   // 节日福利明细跟着「当前有效金额」走：有草稿用草稿的明细，否则用当前发布版的。
   // 合计与 components.welfareCents 始终一致，旧数据没有明细时按合计兜底成一条。
   const welfareItems = normalizeWelfareItems(data.draft?.components ? data.draft.welfareItems : published?.welfareItems, components);
+  // 专项附加扣除的分项同理，但没有明细时不会造占位项（见 normalizeAdditionalDeductionItems）
+  const additionalDeductionItems = normalizeAdditionalDeductionItems(data.draft?.components ? data.draft.additionalDeductionItems : published?.additionalDeductionItems);
   // 只有「当前有效发布版」是强制发出来的才打标记；撤回后重新正常发布，标记自然消失。
   const forced = published
     ? (data.events || []).find(event => event.action === 'forced_publish' && event.revision === published.revision) || null
@@ -234,7 +269,8 @@ async function serializeStatement(statement, actorNames) {
     components,
     totals,
     welfareItems,
-    publishedComponents: published?.components || null,
+    additionalDeductionItems,
+    publishedComponents: fillComponentDefaults(published?.components),
     publishedTotals: published?.totals || null,
     paidCents: sums.netPaidCents,
     remainingCents: Math.max(0, publishedNetPayCents - sums.netPaidCents),
@@ -260,6 +296,27 @@ function getNetPaid(statement) {
 async function requireFinance(req, res) {
   if (!req.user || !isFinance(req.user)) {
     fail(res, 403, '仅财务、公司主账号或总经理/董事长可执行工资管理');
+    return false;
+  }
+  const tenantId = req.user.tenantId?._id || req.user.tenantId;
+  if (String(tenantId || '') !== String(req.tenantId || '')) {
+    fail(res, 403, '薪资账号租户信息不匹配');
+    return false;
+  }
+  return true;
+}
+
+/**
+ * 清除工资条只认薪资角色「财务」：不跟 isFinance 一样给公司主账号 / 总经理 / 董事长兜底。
+ * 清除是不可逆的批量删除，只读角色（总经理、董事长）与老业务的管理身份都不该碰。
+ */
+function isFinanceRole(user) {
+  return user?.status !== 'disabled' && Array.isArray(user.payrollRoles) && user.payrollRoles.includes('finance');
+}
+
+async function requireFinanceRole(req, res) {
+  if (!req.user || !isFinanceRole(req.user)) {
+    fail(res, 403, '仅薪资角色「财务」可以清除工资条');
     return false;
   }
   const tenantId = req.user.tenantId?._id || req.user.tenantId;
@@ -327,7 +384,8 @@ function emptyMonthlyRow(user) {
  * - 每月金额取该月的「有效版本」：有草稿用草稿，否则用最新已发布版本，与工资表展示口径一致；
  *   已撤回且没有草稿的月份没有有效金额，不计入累计。
  * - 累计收入按「合计应发（不含社保公积金）」口径，即收入合计减去病假/事假/旷工扣款；
- *   累计专项扣除 = 个人社保 + 个人公积金。
+ *   累计专项扣除 = 个人社保 + 个人公积金；累计专项附加扣除 = 各月专项附加扣除之和（可为负）。
+ *   后两项在个税公式里是**两个独立的减项**，不要合并成一个数。
  * - 本月金额不在这里累计：本月由录入弹窗用当前输入值参与计算，这里只用它判断任职月数。
  * - 计税月数（「当年截至本月在本单位的任职受雇月份数」）= 从本年度首个有工资条的月份连续数到本月；
  *   本年度还没有任何往月工资条时按 1 个月计（此时累计收入也只有本月，口径自洽）。
@@ -344,6 +402,7 @@ async function collectTaxBasis(tenantId, employeeId, month) {
   const months = [];
   let cumulativeIncomeCents = 0;
   let cumulativeSpecialDeductionCents = 0;
+  let cumulativeAdditionalDeductionCents = 0;
   let cumulativeWithheldTaxCents = 0;
   for (const statement of statements) {
     const effective = effectiveComponents(statement);
@@ -355,10 +414,14 @@ async function collectTaxBasis(tenantId, employeeId, month) {
     const { components, totals } = validated;
     const incomeCents = totals.payableBeforePersonalDeductionsCents;
     const specialDeductionCents = components.employeeSocialInsuranceCents + components.employeeHousingFundCents;
+    // 专项附加扣除单独累计：它不进「累计专项扣除」（那是三险一金个人的口径），
+    // 而是个税公式里的**另一个**减项。老工资条没有这个字段，按 0 计。
+    const additionalDeductionCents = components.specialAdditionalDeductionCents ?? 0;
     cumulativeIncomeCents += incomeCents;
     cumulativeSpecialDeductionCents += specialDeductionCents;
+    cumulativeAdditionalDeductionCents += additionalDeductionCents;
     cumulativeWithheldTaxCents += components.incomeTaxCents;
-    months.push({ month: statement.month, source: effective.source, incomeCents, specialDeductionCents, incomeTaxCents: components.incomeTaxCents });
+    months.push({ month: statement.month, source: effective.source, incomeCents, specialDeductionCents, additionalDeductionCents, incomeTaxCents: components.incomeTaxCents });
   }
   months.sort((a, b) => a.month.localeCompare(b.month));
   const firstIndex = Number(firstMonth.slice(5));
@@ -367,6 +430,7 @@ async function collectTaxBasis(tenantId, employeeId, month) {
     serviceMonths: Math.max(1, month.month - firstIndex + 1),
     cumulativeIncomeCents,
     cumulativeSpecialDeductionCents,
+    cumulativeAdditionalDeductionCents,
     cumulativeWithheldTaxCents,
     months,
   };
@@ -618,7 +682,7 @@ async function publishDraftStatement({ tenantId, employeeId, month, userId, expe
   const revision = (statement.revisions || []).reduce((max, item) => Math.max(max, item.revision), 0) + 1;
   const publishedAt = new Date();
   const update = {
-    $push: { revisions: { revision, employee: statement.employee, components: statement.draft.components, totals: statement.draft.totals, welfareItems: statement.draft.welfareItems || [], publishedBy: userId, publishedAt } },
+    $push: { revisions: { revision, employee: statement.employee, components: statement.draft.components, totals: statement.draft.totals, welfareItems: statement.draft.welfareItems || [], additionalDeductionItems: statement.draft.additionalDeductionItems || [], publishedBy: userId, publishedAt } },
     $set: { currentPublishedRevision: revision, updatedAt: publishedAt },
     $unset: { draft: 1 },
     $inc: { version: 1, __v: 1 },
@@ -637,8 +701,13 @@ exports.saveDraft = async (req, res) => {
     const employee = await loadEmployee(req.params.employeeId, req.tenantId);
     const version = req.body?.version;
     const validated = validatePayrollComponents(req.body?.components);
+    const deductionItems = validateAdditionalDeductionItems(req.body?.items);
     if (!month || !employee || !Number.isInteger(version) || version < 0) return fail(res, 400, '月份、员工或版本无效');
     if (!validated.ok) return fail(res, 400, validated.error);
+    if (!deductionItems.ok) return fail(res, 400, deductionItems.error);
+    // 有分项时以**分项合计**为准，别让「合计」和「分项」两个数打架（个税只认合计）；
+    // 传空数组表示这次没有分项（Excel 导入、旧数据只有合计），此时保留提交上来的合计值。
+    if (deductionItems.items.length) validated.components.specialAdditionalDeductionCents = sumAdditionalDeductionItems(deductionItems.items);
     const now = new Date();
     const existingFull = await PayrollStatement.findOne({ tenantId: req.tenantId, employeeId: employee._id, month: month.value })
       .select('draft.components draft.welfareItems currentPublishedRevision');
@@ -652,6 +721,7 @@ exports.saveDraft = async (req, res) => {
         components: validated.components,
         totals: validated.totals,
         welfareItems: itemsMatchAmount ? previousItems : [],
+        additionalDeductionItems: deductionItems.items,
         updatedBy: req.user._id,
         updatedAt: now,
       },
@@ -727,7 +797,7 @@ exports.withdraw = async (req, res) => {
       $push: { events: { action: 'withdrawn', revision: published.revision, actorId: req.user._id, reason: reason.trim(), at: now } },
       $set: {
         currentPublishedRevision: null,
-        draft: { components: validated.components, totals: validated.totals, welfareItems: normalizeWelfareItems(published.welfareItems, validated.components), updatedBy: statement.draft?.updatedBy || req.user._id, updatedAt: statement.draft?.updatedAt || now },
+        draft: { components: validated.components, totals: validated.totals, welfareItems: normalizeWelfareItems(published.welfareItems, validated.components), additionalDeductionItems: normalizeAdditionalDeductionItems(published.additionalDeductionItems), updatedBy: statement.draft?.updatedBy || req.user._id, updatedAt: statement.draft?.updatedAt || now },
         updatedAt: now,
       },
       $inc: { version: 1, __v: 1 },
@@ -1000,7 +1070,15 @@ exports.batchWelfare = async (req, res) => {
       }
       const values = {
         employee: employeeSnapshot(employee),
-        draft: { components: validated.components, totals: validated.totals, welfareItems: applied.items, updatedBy: req.user._id, updatedAt: now },
+        // 批量福利只改福利那一项，专项附加扣除的分项原样带过去，否则会被这一步冲掉
+        draft: {
+          components: validated.components,
+          totals: validated.totals,
+          welfareItems: applied.items,
+          additionalDeductionItems: normalizeAdditionalDeductionItems(existing?.draft?.additionalDeductionItems || latestPublished(existing)?.additionalDeductionItems),
+          updatedBy: req.user._id,
+          updatedAt: now,
+        },
         updatedAt: now,
       };
       if (!existing) {
@@ -1095,7 +1173,7 @@ exports.importDrafts = async (req, res) => {
       }
       const values = {
         employee: employeeSnapshot(employee),
-        draft: { components: validated.components, totals: validated.totals, welfareItems: [], updatedBy: req.user._id, updatedAt: now },
+        draft: { components: validated.components, totals: validated.totals, welfareItems: [], additionalDeductionItems: [], updatedBy: req.user._id, updatedAt: now },
         updatedAt: now,
       };
       const existing = await PayrollStatement.findOne({ tenantId: req.tenantId, employeeId, month: month.value }).select('_id version currentPublishedRevision');
@@ -1169,4 +1247,70 @@ exports.publishBatch = async (req, res) => {
   }
 };
 
-exports._test = { parseMonth, parsePeriod, paymentSums, paymentStatus, latestPublished, effectiveComponents, collectTaxBasis, serializeStatement, isSafeProofUrl, monthLedgerStatus, isMonthLedgerClosed, publishDraftStatement, loadEmployees, normalizeWelfareItems };
+/**
+ * 清除工资条（当月全部 / 单个员工）。
+ *
+ * 一份 PayrollStatement 文档里装着这条工资条的全部痕迹：草稿、已发布版本、撤回与强制发布留痕、
+ * 发放退款登记。所以「清除」就是**硬删整份文档**，当月回到「未录入」，员工在「我的工资条」也看不到。
+ * **不可恢复**，没有软删除与回收站 —— 前端必须先二次确认。
+ *
+ * 与考勤结账状态无关：已结账月份也允许清（前端在确认框里额外提示这一点），
+ * 否则录错一个数字就没法从头来过。
+ */
+async function clearStatementDocs({ tenantId, month, employeeId }) {
+  const query = employeeId ? { tenantId, month, employeeId } : { tenantId, month };
+  // 先按同一条件取一次快照：删完之后人数、已发布份数、发放记录条数都查不到了，
+  // 返回值要给前端回显「到底清掉了什么」。
+  const existing = await PayrollStatement.find(query).select('currentPublishedRevision payments').lean();
+  if (!existing.length) return null;
+  await PayrollStatement.deleteMany(query);
+  return {
+    deleted: existing.length,
+    /** 其中有多少人删掉的是已发布过的工资条（员工端会跟着消失） */
+    published: existing.filter(item => item.currentPublishedRevision).length,
+    /** 连带删掉的发放/退款登记条数 */
+    payments: existing.reduce((sum, item) => sum + (item.payments?.length || 0), 0),
+  };
+}
+
+/** 清除当月全部工资条。抢月度变更锁，避免与批量导入/发布并发写同一批文档。 */
+exports.clearMonthStatements = async (req, res) => {
+  let monthLock;
+  try {
+    if (!(await requireFinanceRole(req, res))) return;
+    const month = parseMonth(req.params.month);
+    if (!month) return fail(res, 400, '月份格式应为 YYYY-MM');
+    monthLock = await monthCoordination.acquireMonthMutationLock(req.tenantId, month.value);
+    const result = await clearStatementDocs({ tenantId: req.tenantId, month: month.value });
+    if (!result) return fail(res, 409, '当月没有可清除的工资条');
+    return res.json({ ok: true, data: { month: month.value, ...result } });
+  } catch (error) {
+    console.error('payroll clearMonthStatements failed:', error);
+    if (error?.status === 409 || error?.name === 'VersionError') return fail(res, 409, error.message || '考勤台账正在处理中，请稍后重试');
+    return fail(res, 500, '清除工资条失败');
+  } finally {
+    if (monthLock) await monthCoordination.releaseMonthMutationLock(req.tenantId, monthLock).catch(() => {});
+  }
+};
+
+/** 清除单个员工的当月工资条。口径与批量清除完全一致，只多一个员工条件。 */
+exports.clearEmployeeStatement = async (req, res) => {
+  let monthLock;
+  try {
+    if (!(await requireFinanceRole(req, res))) return;
+    const month = parseMonth(req.params.month);
+    if (!month || !mongoose.Types.ObjectId.isValid(req.params.employeeId)) return fail(res, 400, '月份或员工无效');
+    monthLock = await monthCoordination.acquireMonthMutationLock(req.tenantId, month.value);
+    const result = await clearStatementDocs({ tenantId: req.tenantId, month: month.value, employeeId: req.params.employeeId });
+    if (!result) return fail(res, 404, '该员工本月没有可清除的工资条');
+    return res.json({ ok: true, data: { month: month.value, employeeId: req.params.employeeId, ...result } });
+  } catch (error) {
+    console.error('payroll clearEmployeeStatement failed:', error);
+    if (error?.status === 409 || error?.name === 'VersionError') return fail(res, 409, error.message || '考勤台账正在处理中，请稍后重试');
+    return fail(res, 500, '清除工资条失败');
+  } finally {
+    if (monthLock) await monthCoordination.releaseMonthMutationLock(req.tenantId, monthLock).catch(() => {});
+  }
+};
+
+exports._test = { parseMonth, parsePeriod, paymentSums, paymentStatus, latestPublished, effectiveComponents, collectTaxBasis, serializeStatement, isSafeProofUrl, monthLedgerStatus, isMonthLedgerClosed, publishDraftStatement, loadEmployees, normalizeWelfareItems, isFinanceRole };

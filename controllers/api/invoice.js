@@ -642,6 +642,60 @@ exports.updateInvoiceReportTitle = async (req, res) => {
 };
 
 /**
+ * 更新运单发货信息（报表页「修改」用）
+ * 只改当前运单文档上的这些字段，不联动 Company / Destination / Warehouse 等数据字典。
+ */
+exports.updateInvoiceShipmentInfo = async (req, res) => {
+  try {
+    const { waybillNo } = req.params;
+    const body = req.body || {};
+
+    const textFields = ['report_title', 'ship_from', 'ship_to', 'ship_to_phone', 'ship_to_contact', 'ship_phone'];
+    const patch = {};
+    for (const field of textFields) {
+      const value = body[field];
+      if (value === undefined || value === null) continue;
+      if (typeof value !== 'string') {
+        return res.json({ ok: false, message: '字段格式错误' });
+      }
+      patch[field] = value.trim();
+    }
+
+    // 始发地/目的地是运单的结构性字段，不允许清空
+    if (!patch.ship_from || !patch.ship_to) {
+      return res.json({ ok: false, message: '始发地和目的地不能为空' });
+    }
+
+    const invoice = await Invoice.findOne(buildTenantQuery(req, { waybill_no: waybillNo })).exec();
+
+    if (!invoice) {
+      return res.json({ ok: false, message: '运单不存在' });
+    }
+
+    for (const field of textFields) {
+      if (field in patch) invoice[field] = patch[field];
+    }
+    await invoice.save();
+
+    res.json({
+      ok: true,
+      data: {
+        waybill_no: invoice.waybill_no,
+        report_title: invoice.report_title || '',
+        ship_from: invoice.ship_from || '',
+        ship_to: invoice.ship_to || '',
+        ship_to_phone: invoice.ship_to_phone || '',
+        ship_to_contact: invoice.ship_to_contact || '',
+        ship_phone: invoice.ship_phone || '',
+      },
+    });
+  } catch (error) {
+    console.error('updateInvoiceShipmentInfo error:', error);
+    res.status(500).json({ ok: false, message: error.message });
+  }
+};
+
+/**
  * 计算并设置提单状态
  * @param {Object} dbBill - 数据库中的提单对象
  * @param {string} invoiceState - 运单状态

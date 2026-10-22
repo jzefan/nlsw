@@ -2636,82 +2636,18 @@ async function handleConfirmBatchNotNeed() {
   }
 }
 
-// 船运回执整组：船本身 + 它下面的全部车运（含当前页没展示的车运）
-// 独立车运单（不是船、也没有车运子项）返回 null
-function collectVesselReceiptGroup(row: any) {
-  const parent = row.isSubItem ? row.parentRow : row.isVessel ? row : null
-  if (!parent?.vehObj) return null
-
-  const innerList = Object.keys(parent.vehObj)
-  if (innerList.length === 0) return null
-
-  return {
-    parent,
-    vehObj: parent.vehObj,
-    wnoList: parent.waybill_no ? [parent.waybill_no, ...innerList] : innerList,
-  }
-}
-
-// 已结算/已付款的记录不能取消回执（与后端 toggleVesselReceipt 校验一致）
-function isSettledOrPaidState(state?: string) {
-  return state === '已结算' || state === '已付款'
-}
-
-// 内存同步整组回执状态：船主行、已渲染的车运子行，以及 vehObj（重建表格时子行取这里）
-function applyVesselReceipt(group: any, wnoList: string[], receipt: number) {
-  const wanted = new Set(wnoList)
-  tableData.value.forEach((r: any) => {
-    const wno = r.isSubItem ? r.inner_waybill_no : r.waybill_no
-    if (wanted.has(wno)) r.receipt = receipt
-  })
-  wnoList.forEach((wno: string) => {
-    if (group.vehObj[wno]) group.vehObj[wno].receipt = receipt
-  })
-}
-
-// 切换回执状态：船运记录整组联动（船本身 + 它下面的所有车运，含未展示的），
-// 点船运行或它下面任意车运行都是同一个效果；独立车运单只改自己。
+// 切换回执状态：只改当前这一条，船运与它下面的车运互不联动
+// （vehObj 同步一份，重建表格时子行的 receipt 取这里）
 async function handleToggleReceipt(row: any) {
   const newReceipt = row.receipt === 1 ? 0 : 1
-  const group = collectVesselReceiptGroup(row)
-
-  if (!group) {
-    const wno = row.isSubItem ? row.inner_waybill_no : row.waybill_no
-    try {
-      await settleApi.toggleVesselReceipt(wno, newReceipt)
-      row.receipt = newReceipt
-      toast.success(newReceipt === 1 ? '已标记回执' : '已取消回执')
-    } catch (error: any) {
-      toast.error(error.message || '操作失败')
-    }
-    return
-  }
-
-  // 取消回执时跳过已结算/已付款的记录（单条接口本来就会拒掉这些）
-  const wnoList = newReceipt === 0
-    ? group.wnoList.filter((wno: string) => !isSettledOrPaidState(
-        wno === group.parent.waybill_no ? group.parent.vessel_settle_state : group.vehObj[wno]?.state,
-      ))
-    : group.wnoList
-  const skipped = group.wnoList.length - wnoList.length
-
-  if (wnoList.length === 0) {
-    toast.warning('该船下的记录都已结算或已付款，不能取消回执')
-    return
-  }
+  const wno = row.isSubItem ? row.inner_waybill_no : row.waybill_no
 
   try {
-    await settleApi.updateVesselDelayInfo({
-      unshipData: { receipt: newReceipt },
-      wnoList,
-      partInd: 2,
-    })
-    applyVesselReceipt(group, wnoList, newReceipt)
-    toast.success(newReceipt === 1
-      ? `该船下的 ${wnoList.length} 条记录已标记回执`
-      : skipped > 0
-        ? `已取消 ${wnoList.length} 条回执，${skipped} 条已结算/已付款未取消`
-        : `该船下的 ${wnoList.length} 条记录已取消回执`)
+    await settleApi.toggleVesselReceipt(wno, newReceipt)
+    row.receipt = newReceipt
+    const parent = row.isSubItem ? row.parentRow : row.isVessel ? row : null
+    if (parent?.vehObj?.[wno]) parent.vehObj[wno].receipt = newReceipt
+    toast.success(newReceipt === 1 ? '已标记回执' : '已取消回执')
   } catch (error: any) {
     toast.error(error.message || '操作失败')
   }
