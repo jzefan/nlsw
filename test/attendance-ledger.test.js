@@ -247,30 +247,50 @@ test('import stores clock-in records but never touches actual minutes or confirm
   assert.equal(ledger.saved, 1);
 });
 
-test('import only overwrites the columns present in the file', async t => {
-  const tenantId = id(), employee = user(tenantId);
-  const ledger = ledgerDoc({ tenantId, rows: [{
-    employeeId: employee._id, name: '员工', expectedMinutes: 0, actualMinutes: 480,
-    confirmationState: 'confirmed', note: '已核对', lateTotal: 9, noClockRecord: 5, importNote: '旧备注', version: 1,
-  }] });
+test('import replaces the month snapshot: columns missing from the file are cleared', async t => {
+  const tenantId = id(), employee = user(tenantId), other = user(tenantId, { profile: { name: '同事' } });
+  const ledger = ledgerDoc({ tenantId, rows: [
+    {
+      employeeId: employee._id, name: '员工', expectedMinutes: 0, actualMinutes: 480,
+      confirmationState: 'confirmed', note: '已核对', lateWithin10: 0, lateOver10: 0, lateTotal: 9,
+      earlyLeave: 4, noClockRecord: 5, importNote: '旧备注', importedAt: new Date('2026-09-10T00:00:00Z'), version: 1,
+    },
+    {
+      employeeId: other._id, name: '同事', expectedMinutes: 0, actualMinutes: null,
+      confirmationState: 'pending', note: '', lateTotal: 2, earlyLeave: 1, importNote: '同事的备注',
+      importedAt: new Date('2026-09-11T00:00:00Z'), version: 3,
+    },
+  ] });
   mockLedgerStorage(t, ledger);
   t.mock.method(User, 'findOne', condition => findOne(String(condition._id) === String(employee._id) ? employee : null));
   const res = response();
   await ledgerApi.importLedgerRecords(importRequest(tenantId, { role: 'owner' }, {
     month: '2026-09',
-    rows: [{ employeeId: String(employee._id), lateTotal: 2 }], // 只导了迟到合计
+    rows: [{ employeeId: String(employee._id), lateTotal: 2 }], // 文件只覆盖了迟到合计
   }), res);
   assert.equal(res.statusCode, 200);
   const row = ledger.rows[0];
   assert.equal(row.lateTotal, 2);
-  assert.equal(row.noClockRecord, 5, '文件里没填的列不动');
-  assert.equal(row.importNote, '旧备注', '备注留空也不覆盖');
+  assert.equal(row.earlyLeave, null, '文件里没有的列要清空，不能沿用旧值');
+  assert.equal(row.noClockRecord, null);
+  assert.equal(row.importNote, '', '备注留空按清空处理');
   assert.equal(row.actualMinutes, 480, '已确认的实到不受导入影响');
   assert.equal(row.confirmationState, 'confirmed');
+  assert.equal(row.note, '已核对', '确认说明与导入备注分开存，导入不动它');
+
+  // 文件里没出现的人：本月导入的次数、备注、导入时间一并清空
+  const clearedRow = ledger.rows[1];
+  assert.equal(clearedRow.lateTotal, null);
+  assert.equal(clearedRow.earlyLeave, null);
+  assert.equal(clearedRow.importNote, '');
+  assert.equal(clearedRow.importedAt, null);
+  assert.equal(clearedRow.version, 4);
+  assert.deepEqual(res.body.data.cleared.map(item => item.employeeId), [String(other._id)]);
+  assert.equal(ledger.saved, 1);
 });
 
 test('import rejects non-admins, closed months and malformed rows', async t => {
-  const tenantId = id(), employee = user(tenantId);
+  const tenantId = id(), employee = user(tenantId), stale = user(tenantId);
   const openLedger = ledgerDoc({ tenantId, rows: [] });
   mockLedgerStorage(t, openLedger);
   t.mock.method(User, 'findOne', condition => findOne(String(condition._id) === String(employee._id) ? employee : null));
@@ -288,7 +308,10 @@ test('import rejects non-admins, closed months and malformed rows', async t => {
   assert.equal(closedLedger.rows.length, 0);
 
   // 一行数据非法只作废这一行，其他行照常写入
-  const mixed = ledgerDoc({ tenantId, rows: [] });
+  const mixed = ledgerDoc({ tenantId, rows: [{
+    employeeId: stale._id, name: '文件外的人', expectedMinutes: 0, lateTotal: 4,
+    importNote: '旧导入', importedAt: new Date('2026-09-12T00:00:00Z'), version: 1,
+  }] });
   mockLedgerStorage(t, mixed);
   const mixedRes = response();
   await ledgerApi.importLedgerRecords(importRequest(tenantId, { role: 'owner' }, { month: '2026-09', rows: [
@@ -302,8 +325,30 @@ test('import rejects non-admins, closed months and malformed rows', async t => {
   assert.deepEqual(results.map(item => item.status), ['failed', 'created', 'failed', 'failed']);
   assert.match(results[0].error, /迟到合计.*整数/);
   assert.equal(results[2].error, '员工不存在或不属于本公司');
-  assert.equal(mixed.rows.length, 1);
-  assert.equal(mixed.rows[0].noClockRecord, 3);
+  assert.equal(mixed.rows.length, 2);
+  assert.equal(mixed.rows[0].lateTotal, null, '文件外的人照样清空');
+  assert.equal(mixed.rows[0].importedAt, null);
+  assert.equal(mixed.rows[1].noClockRecord, 3);
+});
+
+test('import writes nothing when every row fails', async t => {
+  const tenantId = id(), employee = user(tenantId), stale = user(tenantId);
+  const ledger = ledgerDoc({ tenantId, rows: [{
+    employeeId: stale._id, name: '文件外的人', expectedMinutes: 0, lateTotal: 4,
+    importNote: '旧导入', importedAt: new Date('2026-09-12T00:00:00Z'), version: 1,
+  }] });
+  mockLedgerStorage(t, ledger);
+  t.mock.method(User, 'findOne', () => findOne(null));
+  const res = response();
+  await ledgerApi.importLedgerRecords(importRequest(tenantId, { role: 'owner' }, {
+    month: '2026-09',
+    rows: [{ employeeId: String(employee._id), lateTotal: 10000 }],
+  }), res);
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.data.results[0].status, 'failed');
+  assert.equal(ledger.rows[0].lateTotal, 4, '整批失败时不清空旧记录');
+  assert.equal(ledger.rows[0].importedAt instanceof Date, true);
+  assert.equal(ledger.saved, undefined);
 });
 
 test('manager team queries are restricted to direct reports', async t => {
@@ -808,6 +853,7 @@ test('按人统计的月度口径：实到未知不当 0，迟到早退扣除已
 });
 
 test('按人统计接口：月统计按人给数，年统计带逐月明细', async t => {
+  t.mock.method(Date, 'now', () => new Date('2026-10-20T00:00:00Z').getTime());
   const tenantId = id();
   const first = user(tenantId, { profile: { name: '甲' }, department: '操作部' });
   const second = user(tenantId, { profile: { name: '乙' }, department: '操作部' });
@@ -940,6 +986,7 @@ test('全勤标识：当月无请假无旷工无迟到早退且实际出勤不�
 });
 
 test('统计只列考勤启用（2026-10）之后的月份，之后年份按完整 12 个月展示', async t => {
+  t.mock.method(Date, 'now', () => new Date('2026-10-20T00:00:00Z').getTime());
   const tenantId = id();
   const employee = user(tenantId, { profile: { name: '成道峥' }, department: '操作部' });
   const octoberLedger = ledgerDoc({
@@ -1147,7 +1194,12 @@ test('考勤日志：本月所有申请 + 导入的违纪次数，按时间倒�
   });
   const leave = {
     _id: id(), type: 'leave', status: 'approved', applicantId: first._id, leaveType: 'personal',
-    startAt: new Date('2026-10-12T01:00:00Z'), endAt: new Date('2026-10-12T05:00:00Z'), durationMinutes: 240, reason: '家中有事'
+    startAt: new Date('2026-10-12T01:00:00Z'), endAt: new Date('2026-10-12T05:00:00Z'), durationMinutes: 240, reason: '家中有事',
+    // 两级审批：审核通过时间取最后一步
+    approvals: [
+      { role: 'manager', status: 'approved', reviewedAt: new Date('2026-10-11T02:00:00Z') },
+      { role: 'general_manager', status: 'approved', reviewedAt: new Date('2026-10-12T06:00:00Z') },
+    ]
   };
   const outing = {
     _id: id(), type: 'outing', status: 'pending', applicantId: second._id,
@@ -1155,7 +1207,8 @@ test('考勤日志：本月所有申请 + 导入的违纪次数，按时间倒�
   };
   const appeal = {
     _id: id(), type: 'appeal', status: 'approved', applicantId: first._id, appealType: 'lateWithin10',
-    occurredOn: '2026-10-08', reason: '打卡机故障'
+    occurredOn: '2026-10-08', reason: '打卡机故障',
+    approvals: [{ role: 'general_manager', status: 'approved', reviewedAt: new Date('2026-10-08T03:00:00Z') }]
   };
   t.mock.method(AttendanceMonthLedger, 'findOne', () => query(ledger));
   t.mock.method(User, 'find', () => query([first, second]));
@@ -1172,6 +1225,12 @@ test('考勤日志：本月所有申请 + 导入的违纪次数，按时间倒�
   assert.equal(entries[0].counts.lateTotal, 1);
   assert.equal(entries[0].importNote, '来自考勤机');
   assert.deepEqual(entries.slice(1).map(item => item.type).sort(), ['appeal', 'leave', 'outing']);
+  // 审核通过时间：取审批链最后一步；审批中的申请与导入记录没有这个时间
+  const request = type => entries.find(item => item.type === type);
+  assert.equal(request('leave').approvedAt, '2026-10-12T06:00:00.000Z', '两级审批取最后一步通过时间');
+  assert.equal(request('appeal').approvedAt, '2026-10-08T03:00:00.000Z');
+  assert.equal(request('outing').approvedAt, null, '审批中还没有通过时间');
+  assert.equal(entries.find(item => item.kind === 'import').approvedAt, undefined, '导入记录没有审批');
   assert.equal(entries[1].kind, 'request');
   assert.equal(entries[1].name, '张慧慧', '10-15 的外勤排在 10-12 与 10-08 之前');
   // 时间倒序：导入 10-20 > 外勤 10-15 > 请假 10-12 > 申述 10-08

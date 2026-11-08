@@ -491,7 +491,7 @@ onMounted(() => { if (activeView.value === 'detail') void loadLedger() })
             <DropdownMenuItem @select="logOpen = true">考勤日志</DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
-        <Button v-if="canManage && !isClosed" variant="outline" size="sm" :disabled="loading || hasUnsavedChanges" title="导入迟到、早退、无打卡记录与备注；实到分钟仍需人工确认" @click="importOpen = true"><Upload class="mr-1.5 size-4" />导入考勤</Button>
+        <Button v-if="canManage && !isClosed" variant="outline" size="sm" :disabled="loading || hasUnsavedChanges" title="按整月替换导入迟到、早退、无打卡记录与备注；实到分钟仍需人工确认" @click="importOpen = true"><Upload class="mr-1.5 size-4" />导入考勤</Button>
         <span v-if="closeHint" class="text-xs text-muted-foreground">{{ closeHint }}</span>
         <Button v-if="canManage && isClosed" variant="outline" size="sm" @click="openLedgerAction('reopen')"><UnlockKeyhole class="mr-1.5 size-4" />重新开启</Button>
         <Button v-else-if="canManage" size="sm" :disabled="!ledger || isClosed || !closeReady || hasUnsavedChanges || loading" @click="openLedgerAction('close')"><LockKeyhole class="mr-1.5 size-4" />结账</Button>
@@ -521,7 +521,7 @@ onMounted(() => { if (activeView.value === 'detail') void loadLedger() })
           </DropdownMenuContent>
         </DropdownMenu>
         <template v-if="canManage">
-        <Button v-if="!isClosed" variant="outline" size="sm" :disabled="loading || hasUnsavedChanges" @click="importOpen = true"><Upload class="mr-1.5 size-4" />导入考勤</Button>
+        <Button v-if="!isClosed" variant="outline" size="sm" :disabled="loading || hasUnsavedChanges" title="按整月替换导入迟到、早退、无打卡记录与备注" @click="importOpen = true"><Upload class="mr-1.5 size-4" />导入考勤</Button>
         <Button v-if="isClosed" variant="outline" size="sm" @click="openLedgerAction('reopen')"><UnlockKeyhole class="mr-1.5 size-4" />重新开启</Button>
         <Button v-else size="sm" :disabled="!ledger || !closeReady || hasUnsavedChanges || loading" @click="openLedgerAction('close')"><LockKeyhole class="mr-1.5 size-4" />结账</Button>
         <span v-if="closeHint" class="min-w-0 truncate text-xs text-muted-foreground">{{ closeHint }}</span>
@@ -805,7 +805,7 @@ onMounted(() => { if (activeView.value === 'detail') void loadLedger() })
       </AlertDialogContent>
     </AlertDialog>
 
-    <LedgerImportDialog v-model:open="importOpen" :month="month" :rows="rows" @imported="loadLedger" />
+    <LedgerImportDialog v-model:open="importOpen" :month="month" @imported="loadLedger" />
 
     <LedgerPersonStatsDialog v-model:open="statsOpen" :period="statsPeriod" :month="month" :scope="scope" />
 

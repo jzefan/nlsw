@@ -9,15 +9,15 @@ import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
-import { importAttendanceLedgerRecords, type AttendanceLedgerImportEntry, type AttendanceLedgerImportResult, type AttendanceLedgerRow } from '@/services/api/attendance.api'
+import { getAttendanceLedger, importAttendanceLedgerRecords, type AttendanceLedgerImportEntry, type AttendanceLedgerImportResult, type AttendanceLedgerRow } from '@/services/api/attendance.api'
 
-const props = defineProps<{ month: string, rows: AttendanceLedgerRow[] }>()
+const props = defineProps<{ month: string }>()
 const open = defineModel<boolean>('open', { default: false })
 const emit = defineEmits<{ imported: [] }>()
 
 /** 可导入的字段：都是「次数」。请假不在其中——请假以系统里审批通过的申请单为准。 */
 type ImportField = 'lateWithin10' | 'lateOver10' | 'lateTotal' | 'earlyLeave' | 'noClockRecord'
-type RowStatus = 'ready' | 'missing' | 'ambiguous' | 'invalid' | 'empty'
+type RowStatus = 'ready' | 'missing' | 'ambiguous' | 'invalid'
 
 const IMPORT_FIELDS: ImportField[] = ['lateWithin10', 'lateOver10', 'lateTotal', 'earlyLeave', 'noClockRecord']
 const fieldLabels: Record<ImportField, string> = {
@@ -32,7 +32,6 @@ const statusLabels: Record<RowStatus, string> = {
   missing: '名单里没有',
   ambiguous: '同名待确认',
   invalid: '数据有问题',
-  empty: '无需导入',
 }
 const nameAliases = ['姓名', '员工姓名', '名字']
 /** 表头别名：两级表头拼出来的「迟到10分钟以内」也能认出来。 */
@@ -53,7 +52,8 @@ interface PreviewRow {
   matched: AttendanceLedgerRow | null
   status: RowStatus
   note: string
-  values: Partial<Record<ImportField, number>>
+  /** 空白单元格按 0 写入：文件里出现的人就是本月这个人的全量数据 */
+  values: Record<ImportField, number>
   importNote: string
   invalid: string[]
   /** 导入后的结果 */
@@ -65,11 +65,13 @@ const fileName = ref('')
 const parsing = ref(false)
 const importing = ref(false)
 const preview = ref<PreviewRow[]>([])
+/** 名单固定取全公司：导入是整月替换，不能只看当前页面的范围。 */
+const roster = ref<AttendanceLedgerRow[]>([])
+const rosterLoading = ref(false)
 
-/** 名单：按姓名索引（可能重名），供自动匹配与人工指定。 */
 const rosterByName = computed(() => {
   const map = new Map<string, AttendanceLedgerRow[]>()
-  for (const row of props.rows) {
+  for (const row of roster.value) {
     const key = normalizeText(row.name || row.displayName || '')
     if (!key) continue
     map.set(key, [...(map.get(key) ?? []), row])
@@ -142,8 +144,8 @@ function isNonEmployeeLabel(name: string) {
   return /^[（(].*[)）]$/.test(name) || name.includes('：') || name.includes(':')
 }
 
-/** 空白 = 不动原有值；非法值（负数、文字）整行作废。 */
-function cellToCount(value: unknown): number | undefined | null {
+/** 空白单元格按 0 计（文件中出现的人），非法值（负数、文字）整行作废。 */
+function cellToCount(value: unknown): number | null | undefined {
   const text = String(value ?? '').trim()
   if (!text) return undefined
   const number = Number(text)
@@ -159,12 +161,12 @@ function buildPreview(matrix: unknown[][], plan: ColumnPlan): PreviewRow[] {
     const rawName = String(raw[plan.name] ?? '').trim()
     if (!rawName || isNonEmployeeLabel(rawName)) continue
 
-    const values: Partial<Record<ImportField, number>> = {}
+    const values = Object.fromEntries(IMPORT_FIELDS.map(key => [key, 0])) as Record<ImportField, number>
     const invalid: string[] = []
     for (const { column, key } of plan.fields) {
       const count = cellToCount(raw[column])
       if (count === null) invalid.push(`${fieldLabels[key]}不是有效的次数（应为非负整数）`)
-      else if (count !== undefined) values[key] = count
+      else values[key] = count ?? 0
     }
     const importNote = plan.note >= 0 ? String(raw[plan.note] ?? '').trim() : ''
 
@@ -175,8 +177,6 @@ function buildPreview(matrix: unknown[][], plan: ColumnPlan): PreviewRow[] {
     if (candidates.length > 1) { status = 'ambiguous'; note = `有 ${candidates.length} 个同名员工，请在「对应员工」里指定` }
     else if (!candidates.length) { status = 'missing'; note = '名单里没有这个姓名，请在「对应员工」里指定或检查错别字' }
     if (invalid.length) status = 'invalid'
-    // 表里这一行什么都没填（「空白表示没有违纪行为」）：不是错误，只是没有要写入的内容
-    else if (!Object.keys(values).length && !importNote) status = 'empty'
 
     rows.push({ line: index + 1, rawName, matched, status, note, values, importNote, invalid, outcome: null })
   }
@@ -184,16 +184,43 @@ function buildPreview(matrix: unknown[][], plan: ColumnPlan): PreviewRow[] {
   return rows
 }
 
-const readyRows = computed(() => preview.value.filter(row => row.matched && !row.invalid.length
-  && (Object.keys(row.values).length > 0 || row.importNote)))
+const readyRows = computed(() => preview.value.filter(row => row.matched && !row.invalid.length))
+const readyIds = computed(() => new Set(readyRows.value.map(row => row.matched!.employeeId)))
+
+/** 有过导入记录的台账行：文件里没出现时，这次导入会把它们清空。 */
+function hasImportedRecords(row: AttendanceLedgerRow) {
+  return Boolean(row.importedAt) || Boolean(row.importNote)
+    || [row.lateWithin10, row.lateOver10, row.lateTotal, row.earlyLeave, row.noClockRecord].some(value => typeof value === 'number')
+}
+const clearedCount = computed(() => roster.value.filter(row => hasImportedRecords(row) && !readyIds.value.has(row.employeeId)).length)
 
 function pickEmployee(row: PreviewRow, employeeId: string) {
-  row.matched = props.rows.find(item => item.employeeId === employeeId) ?? null
+  row.matched = roster.value.find(item => item.employeeId === employeeId) ?? null
   if (row.matched) {
-    const empty = !Object.keys(row.values).length && !row.importNote
-    row.status = row.invalid.length ? 'invalid' : empty ? 'empty' : 'ready'
+    row.status = row.invalid.length ? 'invalid' : 'ready'
     row.note = ''
   }
+}
+
+async function loadRoster() {
+  rosterLoading.value = true
+  try {
+    const response = await getAttendanceLedger(props.month, 'company')
+    if (response.ok === false) throw new Error(String(response.error || '读取员工名单失败'))
+    roster.value = response.data?.rows ?? []
+  }
+  catch (error) {
+    roster.value = []
+    toast.error(errorMessage(error, '读取员工名单失败'))
+  }
+  finally {
+    rosterLoading.value = false
+  }
+}
+
+function errorMessage(error: unknown, fallback: string) {
+  const value = error as { response?: { data?: { message?: string, error?: string } }, message?: string }
+  return value?.response?.data?.message || value?.response?.data?.error || value?.message || fallback
 }
 
 async function handleFile(event: Event) {
@@ -204,6 +231,7 @@ async function handleFile(event: Event) {
   fileName.value = file.name
   preview.value = []
   try {
+    if (!roster.value.length) await loadRoster()
     const buffer = await file.arrayBuffer()
     const book = XLSX.read(buffer, { type: 'array' })
     const sheet = book.Sheets[book.SheetNames[0]]
@@ -213,7 +241,7 @@ async function handleFile(event: Event) {
   }
   catch (error) {
     preview.value = []
-    toast.error(error instanceof Error ? error.message : '文件解析失败')
+    toast.error(errorMessage(error, '文件解析失败'))
   }
   finally {
     parsing.value = false
@@ -245,17 +273,20 @@ async function submit() {
     const response = await importAttendanceLedgerRecords(props.month, entries)
     if (response.ok === false) throw new Error(String(response.error || '导入失败'))
     const results = response.data?.results ?? []
+    const cleared = response.data?.cleared ?? []
     for (const row of preview.value) {
       row.outcome = results.find(item => item.employeeId === row.matched?.employeeId) ?? null
     }
     const failed = results.filter(item => item.status === 'failed').length
-    if (failed) toast.error(`导入完成：成功 ${results.length - failed} 人，失败 ${failed} 人`)
-    else toast.success(`已导入 ${results.length} 人的考勤记录`)
+    const succeeded = results.length - failed
+    if (failed) toast.error(`导入完成：成功 ${succeeded} 人，失败 ${failed} 人`)
+    else toast.success(cleared.length ? `已覆盖 ${succeeded} 人，清空 ${cleared.length} 人` : `已覆盖 ${succeeded} 人的考勤记录`)
     emit('imported')
+    // 名单里的旧导入值已经变了，重新取一次，第二次导入时「清空 N 人」才准
+    await loadRoster()
   }
   catch (error) {
-    const value = error as { response?: { data?: { message?: string, error?: string } }, message?: string }
-    toast.error(value?.response?.data?.message || value?.response?.data?.error || value?.message || '导入失败')
+    toast.error(errorMessage(error, '导入失败'))
   }
   finally {
     importing.value = false
@@ -263,9 +294,18 @@ async function submit() {
 }
 
 watch(open, value => {
-  if (value) return
+  if (!value) {
+    preview.value = []
+    fileName.value = ''
+    return
+  }
+  void loadRoster()
+}, { immediate: true })
+
+watch(() => props.month, () => {
   preview.value = []
   fileName.value = ''
+  if (open.value) void loadRoster()
 })
 </script>
 
@@ -275,74 +315,77 @@ watch(open, value => {
       <DialogHeader>
         <DialogTitle>导入考勤记录 · {{ month }}</DialogTitle>
         <DialogDescription>
-          导入迟到次数、早退次数、无打卡记录次数与备注，落到每位员工这一行。
-          系统按「考勤设置 → 实到分钟计算规则」用这些次数算实到建议值，<span class="text-foreground">由考勤管理员确认或修改</span>；空白单元格不会改动已填内容。请假以系统里审批通过的申请单为准，不导入。
+          按整月替换：文件里每个人的次数以文件为准（空白按 0），备注也按文件覆盖或清空；
+          文件里没有的人，本月导入的次数与备注一并清空。实到与确认说明不受影响，
+          请假以系统里审批通过的申请单为准，不导入。
         </DialogDescription>
       </DialogHeader>
 
       <div class="flex flex-wrap items-center gap-2">
         <input ref="fileInput" type="file" accept=".xlsx,.xls,.csv" class="hidden" @change="handleFile">
-        <Button size="sm" :disabled="parsing || importing" @click="fileInput?.click()"><Upload class="mr-1.5 size-4" />{{ parsing ? '解析中…' : '选择文件' }}</Button>
+        <Button size="sm" :disabled="parsing || importing || rosterLoading" @click="fileInput?.click()"><Upload class="mr-1.5 size-4" />{{ parsing ? '解析中…' : '选择文件' }}</Button>
         <Button size="sm" variant="outline" :disabled="importing" @click="downloadTemplate"><Download class="mr-1.5 size-4" />下载模板</Button>
         <span v-if="fileName" class="text-xs text-muted-foreground">{{ fileName }}</span>
+        <span v-else-if="rosterLoading" class="text-xs text-muted-foreground">读取员工名单…</span>
       </div>
 
       <p v-if="!preview.length" class="rounded-md border border-dashed py-8 text-center text-sm text-muted-foreground">选择考勤表后，这里会先显示逐行核对结果，确认无误再导入</p>
 
-      <div v-else class="overflow-x-auto rounded-md border">
-        <Table class="min-w-[860px] text-xs">
-          <TableHeader>
-            <TableRow>
-              <TableHead class="w-10">行</TableHead>
-              <TableHead class="w-24">表中姓名</TableHead>
-              <TableHead class="w-36">对应员工</TableHead>
-              <TableHead v-for="key in IMPORT_FIELDS" :key="key" class="w-20 text-right">{{ fieldLabels[key] }}</TableHead>
-              <TableHead class="min-w-32">备注</TableHead>
-              <TableHead class="w-28">状态</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            <TableRow v-for="row in preview" :key="row.line">
-              <TableCell class="tabular-nums text-muted-foreground">{{ row.line }}</TableCell>
-              <TableCell class="font-medium">{{ row.rawName }}</TableCell>
-              <TableCell>
-                <Select :model-value="row.matched?.employeeId ?? ''" @update:model-value="value => pickEmployee(row, String(value ?? ''))">
-                  <SelectTrigger size="sm" class="w-full text-xs" :aria-label="`指定${row.rawName}对应的员工`">
-                    <SelectValue :placeholder="row.matched ? '' : '请选择员工'" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem v-for="person in rows" :key="person.employeeId" :value="person.employeeId">
-                      {{ person.name }}<span v-if="person.employeeNo" class="text-muted-foreground">（{{ person.employeeNo }}）</span>
-                    </SelectItem>
-                  </SelectContent>
-                </Select>
-                <div v-if="row.matched" class="mt-1 text-[11px] text-muted-foreground">{{ row.matched.employeeNo || '无工号' }}<span v-if="row.matched.department"> · {{ row.matched.department }}</span></div>
-              </TableCell>
-              <TableCell v-for="key in IMPORT_FIELDS" :key="key" class="text-right tabular-nums">
-                <span v-if="row.values[key] !== undefined">{{ row.values[key] }}</span>
-                <span v-else class="text-muted-foreground">—</span>
-              </TableCell>
-              <TableCell>
-                <div v-if="row.importNote" class="max-w-[200px] whitespace-normal break-words text-muted-foreground">{{ row.importNote }}</div>
-                <span v-else class="text-muted-foreground">—</span>
-              </TableCell>
-              <TableCell>
-                <Badge v-if="row.outcome" :variant="row.outcome.status === 'failed' ? 'destructive' : 'outline'">
-                  {{ row.outcome.status === 'failed' ? `失败：${row.outcome.error}` : row.outcome.status === 'created' ? '已新建行' : '已更新' }}
-                </Badge>
-                <Badge v-else-if="row.status === 'ready'" variant="outline">待导入</Badge>
-                <Badge v-else-if="row.status === 'empty'" variant="outline" class="text-muted-foreground">无需导入</Badge>
-                <Badge v-else variant="outline" class="text-amber-700 dark:text-amber-400" :title="row.note">{{ statusLabels[row.status] }}</Badge>
-                <div v-if="row.invalid.length" class="mt-1 text-[11px] text-muted-foreground">{{ row.invalid.join('；') }}</div>
-              </TableCell>
-            </TableRow>
-          </TableBody>
-        </Table>
+      <div v-else class="space-y-2">
+        <p class="text-xs text-muted-foreground">
+          将覆盖 {{ readyRows.length }} 人<span v-if="clearedCount">，另有 {{ clearedCount }} 人旧导入记录会被清空</span>
+        </p>
+        <div class="overflow-x-auto rounded-md border">
+          <Table class="min-w-[860px] text-xs">
+            <TableHeader>
+              <TableRow>
+                <TableHead class="w-10">行</TableHead>
+                <TableHead class="w-24">表中姓名</TableHead>
+                <TableHead class="w-36">对应员工</TableHead>
+                <TableHead v-for="key in IMPORT_FIELDS" :key="key" class="w-20 text-right">{{ fieldLabels[key] }}</TableHead>
+                <TableHead class="min-w-32">备注</TableHead>
+                <TableHead class="w-28">状态</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              <TableRow v-for="row in preview" :key="row.line">
+                <TableCell class="tabular-nums text-muted-foreground">{{ row.line }}</TableCell>
+                <TableCell class="font-medium">{{ row.rawName }}</TableCell>
+                <TableCell>
+                  <Select :model-value="row.matched?.employeeId ?? ''" @update:model-value="value => pickEmployee(row, String(value ?? ''))">
+                    <SelectTrigger size="sm" class="w-full text-xs" :aria-label="`指定${row.rawName}对应的员工`">
+                      <SelectValue :placeholder="row.matched ? '' : '请选择员工'" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem v-for="person in roster" :key="person.employeeId" :value="person.employeeId">
+                        {{ person.name }}<span v-if="person.employeeNo" class="text-muted-foreground">（{{ person.employeeNo }}）</span>
+                      </SelectItem>
+                    </SelectContent>
+                  </Select>
+                  <div v-if="row.matched" class="mt-1 text-[11px] text-muted-foreground">{{ row.matched.employeeNo || '无工号' }}<span v-if="row.matched.department"> · {{ row.matched.department }}</span></div>
+                </TableCell>
+                <TableCell v-for="key in IMPORT_FIELDS" :key="key" class="text-right tabular-nums">{{ row.values[key] }}</TableCell>
+                <TableCell>
+                  <div v-if="row.importNote" class="max-w-[200px] whitespace-normal break-words text-muted-foreground">{{ row.importNote }}</div>
+                  <span v-else class="text-muted-foreground">—</span>
+                </TableCell>
+                <TableCell>
+                  <Badge v-if="row.outcome" :variant="row.outcome.status === 'failed' ? 'destructive' : 'outline'">
+                    {{ row.outcome.status === 'failed' ? `失败：${row.outcome.error}` : row.outcome.status === 'created' ? '已新建行' : '已更新' }}
+                  </Badge>
+                  <Badge v-else-if="row.status === 'ready'" variant="outline">待导入</Badge>
+                  <Badge v-else variant="outline" class="text-amber-700 dark:text-amber-400" :title="row.note">{{ statusLabels[row.status] }}</Badge>
+                  <div v-if="row.invalid.length" class="mt-1 text-[11px] text-muted-foreground">{{ row.invalid.join('；') }}</div>
+                </TableCell>
+              </TableRow>
+            </TableBody>
+          </Table>
+        </div>
       </div>
 
       <DialogFooter>
         <Button variant="outline" :disabled="importing" @click="open = false">关闭</Button>
-        <Button :disabled="!readyRows.length || importing" @click="submit">{{ importing ? '导入中…' : `导入 ${readyRows.length} 人` }}</Button>
+        <Button :disabled="!readyRows.length || importing || rosterLoading" @click="submit">{{ importing ? '导入中…' : `覆盖导入 ${readyRows.length} 人` }}</Button>
       </DialogFooter>
     </DialogContent>
   </Dialog>

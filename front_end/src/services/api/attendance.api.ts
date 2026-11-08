@@ -220,7 +220,10 @@ export interface AttendanceLedgerRow {
   requiresLeaveReconciliation?: boolean
 }
 
-/** 一行要导入的考勤记录：留空 / 不传的字段不会覆盖原有值。 */
+/**
+ * 一行要导入的考勤记录。
+ * 导入按整月快照替换：请求里的行就是本月导入数据的全量，没传的次数字段按「未知」清空。
+ */
 export interface AttendanceLedgerImportEntry {
   employeeId: string
   name?: string
@@ -238,6 +241,19 @@ export interface AttendanceLedgerImportResult {
   status: 'created' | 'updated' | 'failed'
   fields?: string[]
   error?: string
+}
+
+/** 文件里没有、被整月替换清空掉导入记录的员工。 */
+export interface AttendanceLedgerImportClearedEntry {
+  employeeId: string
+  name: string
+}
+
+export interface AttendanceLedgerImportPayload {
+  month: string
+  results: AttendanceLedgerImportResult[]
+  cleared: AttendanceLedgerImportClearedEntry[]
+  version?: number
 }
 
 export interface AttendanceLedgerTotals {
@@ -313,6 +329,8 @@ export interface AttendanceLogEntry {
   // 申请单
   type?: string
   status?: string
+  /** 审核通过时间：审批链最后一步通过的时刻；审批中 / 驳回 / 撤回为 null */
+  approvedAt?: string | null
   leaveType?: string
   compensation?: string
   appealType?: string
@@ -641,7 +659,7 @@ export async function saveAttendanceLedgerActualRule(rule: AttendanceLedgerActua
 }
 
 export async function importAttendanceLedgerRecords(month: string, rows: AttendanceLedgerImportEntry[]) {
-  const response = await axiosInstance.post<AttendanceResponse<{ month: string, results: AttendanceLedgerImportResult[] }>>('/attendance/ledger/import', { month, rows })
+  const response = await axiosInstance.post<AttendanceResponse<AttendanceLedgerImportPayload>>('/attendance/ledger/import', { month, rows })
   return response.data
 }
 

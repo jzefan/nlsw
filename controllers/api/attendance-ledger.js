@@ -717,7 +717,10 @@ function isLedgerConfirmationEnabled() {
   return secrets.ledgerConfirmation === true;
 }
 
-/** 导入的考勤记录字段：单位都是**次数**；未提供的字段不动，避免把已确认的内容清空。 */
+/**
+ * 导入的考勤记录字段：单位都是**次数**。
+ * 导入按「整月快照」处理：请求里的行就是本月导入数据的全量，没提供的字段一律清空。
+ */
 const IMPORT_COUNT_FIELDS = ['lateWithin10', 'lateOver10', 'lateTotal', 'earlyLeave', 'noClockRecord'];
 /** 报错会直接显示在导入预览里，所以要用中文列名，不要漏出字段 key。 */
 const IMPORT_FIELD_LABELS = {
@@ -732,32 +735,39 @@ const IMPORT_MAX_COUNT = 9999;
 /**
  * 把一行导入内容归一化成要写入的字段。
  * 返回 { ok: true, patch } 或 { ok: false, error } —— 单行出错只作废这一行，不影响其他行。
+ * patch 一定带上全部次数字段：没提供的清成 null（未知），绝不沿用上一次导入的值。
  */
 function normalizeImportEntry(input) {
   if (!input || typeof input !== 'object') return { ok: false, error: '导入行格式无效' };
   const patch = {};
+  let provided = 0;
   for (const key of IMPORT_COUNT_FIELDS) {
     const raw = input[key];
-    // 空白单元格 = 不动（保持原值）；0 是有意义的值（确认没有这类违纪）
-    if (raw === undefined || raw === null || raw === '') continue;
+    // 没提供 = 这次文件里没有这一列 → 清空；0 是有意义的值（确认没有这类违纪）
+    if (raw === undefined || raw === null || raw === '') { patch[key] = null; continue; }
     const value = Number(raw);
     if (!Number.isInteger(value) || value < 0 || value > IMPORT_MAX_COUNT) {
       return { ok: false, error: `${IMPORT_FIELD_LABELS[key]} 必须是 0 至 ${IMPORT_MAX_COUNT} 之间的整数（次数）` };
     }
     patch[key] = value;
+    provided++;
   }
-  if (typeof input.importNote === 'string') {
-    if (input.importNote.length > 2000) return { ok: false, error: '备注不能超过 2000 字' };
-    // 备注留空同样不动，避免覆盖管理员已经写好的说明
-    if (input.importNote.trim()) patch.importNote = input.importNote.trim();
+  if (input.importNote !== undefined && input.importNote !== null && typeof input.importNote !== 'string') {
+    return { ok: false, error: '备注格式无效' };
   }
-  if (!Object.keys(patch).length) return { ok: false, error: '这一行没有可导入的内容' };
+  // 备注同样按文件覆盖：文件里留空就是没有备注，不保留上一次的说明
+  const importNote = String(input.importNote ?? '').trim();
+  if (importNote.length > 2000) return { ok: false, error: '备注不能超过 2000 字' };
+  patch.importNote = importNote;
+  if (!provided && !importNote) return { ok: false, error: '这一行没有可导入的内容' };
   return { ok: true, patch };
 }
 
 /**
  * 批量导入考勤记录（迟到 / 早退 / 无打卡记录 / 备注）。
  * 只登记次数，不直接等于实到、也不参与金额计算——实到按规则算成建议值后由考勤管理员确认或修改。
+ * 整月快照式替换：文件里出现的人按文件覆盖（空白按 0、备注清空），文件外的人清空本月导入记录；
+ * 实到分钟、确认状态与确认说明不属于导入数据，任何情况下都不动。
  */
 exports.importLedgerRecords = async (req, res) => {
   let mutationLock;
@@ -775,6 +785,9 @@ exports.importLedgerRecords = async (req, res) => {
     if (ledger.status === 'closed') return err(res, 409, '已结账月份不可导入考勤记录');
 
     const results = [];
+    const importedIds = new Set();
+    // 文件里出现但这一行没导入成功（数据不合法 / 员工查不到）：保留原值，不参与下面的清空
+    const keptIds = new Set();
     for (const item of list) {
       const employeeId = item?.employeeId;
       if (!employeeId || !mongoose.Types.ObjectId.isValid(String(employeeId))) {
@@ -783,16 +796,19 @@ exports.importLedgerRecords = async (req, res) => {
       }
       const normalized = normalizeImportEntry(item);
       if (!normalized.ok) {
+        keptIds.add(String(employeeId));
         results.push({ employeeId: String(employeeId), name: item?.name ?? '', status: 'failed', error: normalized.error });
         continue;
       }
       const user = await User.findOne({ _id: employeeId, tenantId: req.tenantId })
         .select('employeeNo phone profile.phone profile.name userid department status role attendanceTracked');
       if (!user) {
+        keptIds.add(String(employeeId));
         results.push({ employeeId: String(employeeId), name: item?.name ?? '', status: 'failed', error: '员工不存在或不属于本公司' });
         continue;
       }
       if (!isAttendanceTracked(user)) {
+        keptIds.add(String(employeeId));
         results.push({ employeeId: String(employeeId), name: user.profile?.name || user.userid || '', status: 'failed', error: '该员工未纳入考勤统计' });
         continue;
       }
@@ -806,15 +822,31 @@ exports.importLedgerRecords = async (req, res) => {
       for (const [key, value] of Object.entries(normalized.patch)) row[key] = value;
       row.importedAt = new Date();
       row.version = (row.version || 0) + 1;
+      importedIds.add(String(user._id));
       results.push({ employeeId: String(employeeId), name: user.profile?.name || user.userid || '', status, fields: Object.keys(normalized.patch) });
     }
 
+    // 整月快照：文件里没出现的人，本月导入的次数、备注和导入时间一并清空。
+    // 一行都没成功时不落库、也不清空，避免一份坏文件把整月记录抹掉。
+    const cleared = [];
     if (results.some(item => item.status !== 'failed')) {
+      for (const row of ledger.rows) {
+        const id = String(row.employeeId);
+        if (importedIds.has(id) || keptIds.has(id)) continue;
+        const hadImport = Boolean(row.importedAt) || Boolean(row.importNote)
+          || IMPORT_COUNT_FIELDS.some(key => Number.isInteger(row[key]));
+        if (!hadImport) continue;
+        for (const key of IMPORT_COUNT_FIELDS) row[key] = null;
+        row.importNote = '';
+        row.importedAt = null;
+        row.version = (row.version || 0) + 1;
+        cleared.push({ employeeId: id, name: row.name || '' });
+      }
       ledger.version++;
       ledger.updatedAt = new Date();
       await ledger.save();
     }
-    return res.json({ ok: true, data: { month: monthValue, results } });
+    return res.json({ ok: true, data: { month: monthValue, results, cleared, version: ledger.version } });
   } catch (e) {
     if (e.status === 409) return err(res, 409, e.message);
     if (e.name === 'VersionError') return err(res, 409, '台账已被其他管理员修改，请刷新重试');
@@ -1299,6 +1331,22 @@ exports.getPersonDetail = async (req, res) => {
 };
 
 /**
+ * 审核通过时间：审批链最后一步通过的时间。
+ * 只有「已通过」与「已取消」（通过后才取消）有值；审批中 / 驳回 / 撤回没有通过时间，给 null。
+ */
+function approvedAtOf(request) {
+  if (!['approved', 'cancelled'].includes(request.status)) return null;
+  let latest = null;
+  for (const step of request.approvals || []) {
+    if (step.status !== 'approved' || !step.reviewedAt) continue;
+    const at = new Date(step.reviewedAt);
+    if (Number.isNaN(at.valueOf())) continue;
+    if (!latest || at > latest) latest = at;
+  }
+  return latest ? latest.toISOString() : null;
+}
+
+/**
  * 考勤日志：本月所有人的申请明细 + 导入的迟到/早退/无打卡记录，按时间倒序。
  * 申请按业务日期（起止/发生日期）排，导入按导入时间排；导入本身只有「当月次数」，没有具体日期。
  */
@@ -1350,6 +1398,7 @@ exports.getAttendanceLog = async (req, res) => {
         department: person.department,
         type: request.type,
         status: request.status,
+        approvedAt: approvedAtOf(request),
         leaveType: request.leaveType || '',
         compensation: request.compensation || '',
         appealType: request.appealType || '',
