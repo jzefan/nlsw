@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { KeyRound, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-vue-next'
+import { KeyRound, Pencil, Plus, Power, PowerOff, RefreshCw, Trash2 } from 'lucide-vue-next'
 import { toast } from 'vue-sonner'
 
 import { BasicPage } from '@/components/global-layout'
@@ -13,6 +13,7 @@ import {
   getPrivilegeDisplay,
   getUsers,
   resetPassword,
+  setUserStatus,
   titleOptions,
   updateUser,
 } from '@/services/api/user.api'
@@ -60,6 +61,7 @@ const editForm = ref<UserFormData>({
 })
 
 // 权限选项
+// 权限清单：新增权限只改这一处（状态、解析、生成、界面都由它派生）
 const permissionOptions = [
   { id: 'admin', label: '管理员' },
   { id: 'operator', label: '业务' },
@@ -68,26 +70,33 @@ const permissionOptions = [
   { id: 'custRevenue', label: '客户营业额' },
   { id: 'vesselRevenue', label: '车船营业额' },
   { id: 'selfVehicle', label: '自有车管理' },
-  { id: 'seePrice', label: '查看价格' },
+  { id: 'seePrice', label: '查看客户价格' },
+  { id: 'seeVesselPrice', label: '查看车船价格' },
   { id: 'custSettle', label: '客户结算' },
   { id: 'vesselSettle', label: '车船结算' },
   { id: 'deleteInvoice', label: '删除运单' },
-]
+] as const
+
+type PermissionKey = (typeof permissionOptions)[number]['id']
+
+function isPricePermission(id: string) {
+  return id === 'seePrice' || id === 'seeVesselPrice'
+}
+
+function isPermissionDisabled(id: PermissionKey) {
+  return permissions.value.admin && id !== 'admin' && !isPricePermission(id)
+}
+
+function getEditablePrivilegeDisplay(privilege: string[]) {
+  return getPrivilegeDisplay(isAdminPrivilege(privilege) ? privilege.filter(isPricePermission) : privilege)
+}
 
 // 权限状态
-const permissions = ref({
-  admin: false,
-  operator: false,
-  statistics: false,
-  account: false,
-  custRevenue: false,
-  vesselRevenue: false,
-  selfVehicle: false,
-  seePrice: false,
-  custSettle: false,
-  vesselSettle: false,
-  deleteInvoice: false,
-})
+function emptyPermissions(): Record<PermissionKey, boolean> {
+  return Object.fromEntries(permissionOptions.map(opt => [opt.id, false])) as Record<PermissionKey, boolean>
+}
+
+const permissions = ref<Record<PermissionKey, boolean>>(emptyPermissions())
 
 // 用户名重复检查
 const usernameDuplicate = ref(false)
@@ -101,7 +110,7 @@ async function loadData() {
       users.value = result.data
     }
   } catch (e: any) {
-    toast.error('加载数据失败', { description: e.message })
+    toast.error('加载数据失败', { description: errorText(e) })
   } finally {
     loading.value = false
   }
@@ -188,19 +197,7 @@ function getTitleCode(label: string): string {
 
 // 重置权限状态
 function resetPermissions() {
-  permissions.value = {
-    admin: false,
-    operator: false,
-    statistics: false,
-    account: false,
-    custRevenue: false,
-    vesselRevenue: false,
-    selfVehicle: false,
-    seePrice: false,
-    custSettle: false,
-    vesselSettle: false,
-    deleteInvoice: false,
-  }
+  permissions.value = emptyPermissions()
 }
 
 // 解析权限数组到 checkbox 状态
@@ -208,72 +205,50 @@ function parsePrivilege(privilege: string[]) {
   resetPermissions()
   if (!Array.isArray(privilege)) return
 
-  if (privilege.includes('admin')) {
-    permissions.value.admin = true
-    return
-  }
-
-  permissions.value.operator = privilege.includes('operator')
-  permissions.value.statistics = privilege.includes('statistics')
-  permissions.value.account = privilege.includes('account')
-  permissions.value.custRevenue = privilege.includes('custRevenue')
-  permissions.value.vesselRevenue = privilege.includes('vesselRevenue')
-  permissions.value.selfVehicle = privilege.includes('selfVehicle')
-  permissions.value.seePrice = privilege.includes('seePrice')
-  permissions.value.custSettle = privilege.includes('custSettle')
-  permissions.value.vesselSettle = privilege.includes('vesselSettle')
-  permissions.value.deleteInvoice = privilege.includes('deleteInvoice')
+  permissions.value.admin = privilege.includes('admin')
+  permissionOptions.forEach(({ id }) => {
+    if (!isPermissionDisabled(id)) permissions.value[id] = privilege.includes(id)
+  })
 }
 
 // 生成权限数组
 function generatePrivilege(): string[] {
-  if (permissions.value.admin) {
-    return ['admin']
-  }
-
-  const result: string[] = []
-  if (permissions.value.operator) result.push('operator')
-  if (permissions.value.statistics) result.push('statistics')
-  if (permissions.value.account) result.push('account')
-  if (permissions.value.custRevenue) result.push('custRevenue')
-  if (permissions.value.vesselRevenue) result.push('vesselRevenue')
-  if (permissions.value.selfVehicle) result.push('selfVehicle')
-  if (permissions.value.seePrice) result.push('seePrice')
-  if (permissions.value.custSettle) result.push('custSettle')
-  if (permissions.value.vesselSettle) result.push('vesselSettle')
-  if (permissions.value.deleteInvoice) result.push('deleteInvoice')
-
-  return result
+  // 顺序取自 permissionOptions，保存出去的权限数组与界面顺序一致
+  return permissionOptions
+    .map(opt => opt.id)
+    .filter(id => permissions.value[id] && !isPermissionDisabled(id))
 }
 
 // 管理员权限切换
 function onAdminChange(checked: boolean) {
-  if (checked) {
-    permissions.value.admin = true
-    permissions.value.operator = false
-    permissions.value.statistics = false
-    permissions.value.account = false
-    permissions.value.custRevenue = false
-    permissions.value.vesselRevenue = false
-    permissions.value.selfVehicle = false
-    permissions.value.seePrice = false
-    permissions.value.custSettle = false
-    permissions.value.vesselSettle = false
-    permissions.value.deleteInvoice = false
-  } else {
-    permissions.value.admin = false
+  permissions.value.admin = checked
+  if (!checked) return
+  permissionOptions.forEach(({ id }) => {
+    if (isPermissionDisabled(id)) permissions.value[id] = false
+  })
+}
+
+// 权限勾选：管理员走互斥逻辑，其余项直接写入
+function onPermissionChange(id: PermissionKey, checked: boolean) {
+  if (id === 'admin') {
+    onAdminChange(checked)
+    return
   }
+  permissions.value[id] = checked
 }
 
 // 职务变更
 function onTitleChange(value: string | number | bigint | boolean | Record<string, any> | null) {
   if (!value || typeof value !== 'string') return
-  // 董事长、总经理、经理都是管理岗：默认勾选全部业务权限
+  // 董事长、总经理、经理默认勾选管理员。
   if (value === 'ceo' || value === 'gm' || value === 'mgr') {
     onAdminChange(true)
   } else {
-    permissions.value.admin = false
-    resetPermissions()
+    permissions.value = {
+      ...emptyPermissions(),
+      seePrice: permissions.value.seePrice,
+      seeVesselPrice: permissions.value.seeVesselPrice,
+    }
     if (value === 'operator') {
       permissions.value.operator = true
     } else if (value === 'account') {
@@ -298,24 +273,25 @@ function checkUsernameDuplicate() {
 // 是否可以提交
 const canSubmit = computed(() => {
   const hasUsername = !!editForm.value.userid.trim()
-  const hasPhone = !!editForm.value.phone.trim()
   const hasTitle = !!editForm.value.title
-  const hasPermission =
-    permissions.value.admin ||
-    permissions.value.operator ||
-    permissions.value.statistics ||
-    permissions.value.account ||
-    permissions.value.custRevenue ||
-    permissions.value.vesselRevenue ||
-    permissions.value.selfVehicle
+  // 直接用最终生成的权限数组判空，避免逐个枚举时漏掉新增的权限项
+  const hasPermissionSelected = generatePrivilege().length > 0
 
-  return hasUsername && hasPhone && hasTitle && hasPermission && !usernameDuplicate.value
+  // 手机号不参与判定：后端 profile.phone 是可选的（空值不写唯一键 phone），
+  // 而存量账号大多没有手机号，一旦必填，「确定」会永久置灰 —— 连改权限都存不了。
+  return hasUsername && hasTitle && hasPermissionSelected && !usernameDuplicate.value
 })
 
 // 获取职务中文名
 function getTitleLabel(code: string): string {
   const option = titleOptions.find((o) => o.value === code)
   return option?.label || code
+}
+
+// 后端拒绝（403/409 等）时把它的中文原因带出来，
+// 别只显示 axios 的 "Request failed with status code 403"——那样用户永远不知道为什么失败。
+function errorText(e: any): string {
+  return e?.response?.data?.message || e?.response?.data?.error || e?.message || '未知错误'
 }
 
 // 保存
@@ -337,6 +313,7 @@ async function handleSave() {
     }
 
     if (result.ok) {
+      if (authUser.value?.userid === data.userid) authUser.value.privilege = data.privilege
       toast.success(dialogMode.value === 'add' ? '用户添加成功' : '用户修改成功')
       showEditDialog.value = false
       selectedUsers.value = []
@@ -345,7 +322,7 @@ async function handleSave() {
       toast.error('操作失败', { description: result.message || result.response })
     }
   } catch (e: any) {
-    toast.error('操作失败', { description: e.message })
+    toast.error('操作失败', { description: errorText(e) })
   }
 }
 
@@ -375,6 +352,10 @@ async function handleDeleteOne(user: User) {
     toast.warning('不能删除自己的账号')
     return
   }
+  if (user.deletionProtected) {
+    toast.warning('管理员/薪资/审批账号不可删除')
+    return
+  }
   if (!(await confirm({
     title: '确认删除用户',
     description: `确定要删除用户 "${user.name || user.userid}" 吗?`,
@@ -392,24 +373,25 @@ async function handleDeleteOne(user: User) {
       toast.error('删除失败', { description: result.message || result.response })
     }
   } catch (e: any) {
-    toast.error('删除失败', { description: e.message })
+    toast.error('删除失败', { description: errorText(e) })
   }
 }
 
 // 批量删除用户
 async function handleDeleteSelected() {
-  // 过滤掉主账号和自己
-  const deletable = selectedUsers.value.filter((u) => !isOwnerUser(u) && !isSelf(u))
+  // 过滤掉主账号、自己和受保护身份（管理员/薪资/审批账号）
+  const deletable = selectedUsers.value.filter((u) => !isOwnerUser(u) && !isSelf(u) && !u.deletionProtected)
   if (deletable.length === 0) {
-    toast.warning('没有可删除的用户（主账号和自己不可删除）')
+    toast.warning('没有可删除的用户（主账号、自己、管理员/薪资/审批账号不可删除）')
     return
   }
 
   const count = deletable.length
+  const skipped = selectedUsers.value.length - count
   const names = deletable.map((u) => u.name || u.userid).join(', ')
   if (!(await confirm({
     title: '确认批量删除用户',
-    description: `确定要删除 ${count} 个用户吗?\n${names}`,
+    description: `确定要删除 ${count} 个用户吗?\n${names}${skipped > 0 ? `\n（已跳过 ${skipped} 个不可删除的账号）` : ''}`,
     confirmButtonText: '确认删除',
     destructive: true,
   }))) return
@@ -436,7 +418,7 @@ async function handleDeleteSelected() {
     selectedUsers.value = []
     loadData()
   } catch (e: any) {
-    toast.error('删除失败', { description: e.message })
+    toast.error('删除失败', { description: errorText(e) })
   }
 }
 
@@ -464,7 +446,33 @@ async function handleResetPassword() {
     }
   } catch (e: any) {
     // 403 这类拒绝是业务判定（不是网络故障），要读后端给的判定文案，别只显示 axios 的 "Request failed with status code 403"
-    toast.error('重置密码失败', { description: e.response?.data?.message || e.response?.data?.error || e.message })
+    toast.error('重置密码失败', { description: errorText(e) })
+  }
+}
+
+// 停用 / 启用账号：离职但还要保留考勤、工资数据的员工走这条路
+async function handleToggleStatus(user: User) {
+  const disabling = user.status !== 'disabled'
+  const who = user.name || user.userid
+  if (disabling) {
+    if (!(await confirm({
+      title: '确认停用账号',
+      description: `停用后 "${who}" 将无法登录，考勤、工资等数据保留；若其还有待审批事项需要另行转交。`,
+      confirmButtonText: '停用',
+      destructive: true,
+    }))) return
+  }
+
+  try {
+    const result = await setUserStatus({ userid: user.userid, status: disabling ? 'disabled' : 'active' })
+    if (result.ok) {
+      toast.success(disabling ? `已停用 ${who}` : `已启用 ${who}`)
+      loadData()
+    } else {
+      toast.error('操作失败', { description: result.message || result.response })
+    }
+  } catch (e: any) {
+    toast.error('操作失败', { description: errorText(e) })
   }
 }
 
@@ -475,7 +483,12 @@ onMounted(() => {
 </script>
 
 <template>
-  <BasicPage title="用户管理" description="管理系统用户账号和权限">
+  <BasicPage
+    title="用户管理"
+    description="管理系统用户账号和权限"
+    fill
+    class="h-[calc(100svh-49px)] min-h-[24rem] sm:h-[calc(100svh-82px)]"
+  >
     <template #actions>
       <div class="flex items-center gap-2">
         <UiButton variant="outline" size="sm" @click="loadData">
@@ -489,8 +502,10 @@ onMounted(() => {
       </div>
     </template>
 
+    <!-- 高度锁在视口内，长列表只在表格里滚：只扣掉本组件之外的部分 —— 顶栏 h-12(49) + 页内边距 p-4(32) = 82；
+         移动端布局是 p-0，只扣顶栏 49。页头与 py-2 在本组件内部，由 flex 自己分配，不参与扣减。 -->
     <!-- 工具栏 -->
-    <div class="mb-4 flex flex-wrap items-center justify-between gap-2">
+    <div class="mb-3 flex flex-wrap items-center justify-between gap-2 shrink-0">
       <div class="flex flex-wrap items-center gap-2">
         <UiButton variant="outline" size="sm" :disabled="!selectedUser" @click="openEditDialog()">
           <Pencil class="w-4 h-4 mr-1" />
@@ -510,10 +525,11 @@ onMounted(() => {
       </div>
     </div>
 
-    <!-- 桌面端表格 -->
-    <div class="hidden sm:block border rounded-lg overflow-auto">
+    <!-- 桌面端表格：滚动发生在表格内部，表头吸顶 -->
+    <div class="hidden sm:flex sm:flex-col border rounded-lg overflow-hidden flex-1 min-h-0">
+      <div class="overflow-auto flex-1">
       <table class="w-full text-sm">
-        <thead class="bg-muted/50">
+        <thead class="bg-muted/50 sticky top-0 z-10">
           <tr>
             <th class="p-3 w-10">
               <input
@@ -529,7 +545,7 @@ onMounted(() => {
             <th class="p-3 text-left">角色</th>
             <th class="p-3 text-left">职务</th>
             <th class="p-3 text-left">权限</th>
-            <th class="p-3 w-16 text-center">操作</th>
+            <th class="p-3 w-32 text-center">操作</th>
           </tr>
         </thead>
         <tbody>
@@ -548,7 +564,16 @@ onMounted(() => {
                 @change="handleUserCheck(user, ($event.target as HTMLInputElement).checked)"
               />
             </td>
-            <td class="p-3">{{ user.userid }}</td>
+            <td class="p-3">
+              {{ user.userid }}
+              <UiBadge
+                v-if="user.status === 'disabled'"
+                variant="outline"
+                class="ml-1 px-1 py-0 text-[10px] text-muted-foreground"
+              >
+                已停用
+              </UiBadge>
+            </td>
             <td class="p-3">{{ user.phone }}</td>
             <td class="p-3">{{ user.name }}</td>
             <td class="p-3">
@@ -558,19 +583,44 @@ onMounted(() => {
             </td>
             <td class="p-3">{{ user.title }}</td>
             <td class="p-3">
-              <UiBadge v-if="user.privilege.includes('admin')" variant="destructive"> 管理 </UiBadge>
-              <span v-else>{{ getPrivilegeDisplay(user.privilege) }}</span>
+              <UiBadge v-if="user.privilege.includes('admin')" variant="destructive" class="mr-1"> 管理 </UiBadge>
+              <span v-if="getEditablePrivilegeDisplay(user.privilege)">{{ getEditablePrivilegeDisplay(user.privilege) }}</span>
             </td>
             <td class="p-3 text-center" @click.stop>
-              <UiButton
-                v-if="!isOwnerUser(user) && !isSelf(user)"
-                variant="ghost"
-                size="icon"
-                class="h-8 w-8 text-muted-foreground hover:text-destructive"
-                @click="handleDeleteOne(user)"
-              >
-                <Trash2 class="h-4 w-4" />
-              </UiButton>
+              <div class="flex items-center justify-center gap-0.5">
+                <UiButton
+                  variant="ghost"
+                  size="icon"
+                  class="h-8 w-8 text-muted-foreground hover:text-primary"
+                  title="修改"
+                  @click="openEditDialog(user)"
+                >
+                  <Pencil class="h-4 w-4" />
+                </UiButton>
+                <UiButton
+                  v-if="!isOwnerUser(user) && user.role !== 'platform' && !isSelf(user)"
+                  variant="ghost"
+                  size="icon"
+                  class="h-8 w-8 text-muted-foreground"
+                  :class="user.status === 'disabled' ? 'hover:text-emerald-600' : 'hover:text-amber-600'"
+                  :title="user.status === 'disabled' ? '启用账号' : '停用账号'"
+                  @click="handleToggleStatus(user)"
+                >
+                  <Power v-if="user.status === 'disabled'" class="h-4 w-4" />
+                  <PowerOff v-else class="h-4 w-4" />
+                </UiButton>
+                <UiButton
+                  v-if="!isOwnerUser(user) && !isSelf(user)"
+                  variant="ghost"
+                  size="icon"
+                  class="h-8 w-8 text-muted-foreground hover:text-destructive"
+                  :disabled="user.deletionProtected"
+                  :title="user.deletionProtected ? '管理员/薪资/审批账号不可删除' : '删除'"
+                  @click="handleDeleteOne(user)"
+                >
+                  <Trash2 class="h-4 w-4" />
+                </UiButton>
+              </div>
             </td>
           </tr>
           <tr v-if="users.length === 0 && !loading">
@@ -578,10 +628,11 @@ onMounted(() => {
           </tr>
         </tbody>
       </table>
+      </div>
     </div>
 
     <!-- 移动端卡片列表 -->
-    <div class="sm:hidden space-y-2">
+    <div class="sm:hidden space-y-2 flex-1 min-h-0 overflow-auto">
       <div v-if="users.length === 0 && !loading" class="p-8 text-center text-muted-foreground border rounded-lg">
         暂无数据
       </div>
@@ -610,12 +661,15 @@ onMounted(() => {
                 <UiBadge v-if="user.privilege.includes('admin')" variant="destructive" class="text-[10px] px-1 py-0">
                   管理
                 </UiBadge>
+                <UiBadge v-if="user.status === 'disabled'" variant="outline" class="text-[10px] px-1 py-0 text-muted-foreground">
+                  已停用
+                </UiBadge>
               </div>
               <div class="text-xs text-muted-foreground mt-1 space-y-0.5">
                 <div v-if="user.name">{{ user.name }} <span v-if="user.title" class="ml-1">/ {{ user.title }}</span></div>
                 <div v-if="user.phone">{{ user.phone }}</div>
-                <div v-if="!user.privilege.includes('admin') && getPrivilegeDisplay(user.privilege)">
-                  {{ getPrivilegeDisplay(user.privilege) }}
+                <div v-if="getEditablePrivilegeDisplay(user.privilege)">
+                  {{ getEditablePrivilegeDisplay(user.privilege) }}
                 </div>
               </div>
             </div>
@@ -629,7 +683,16 @@ onMounted(() => {
               编辑
             </button>
             <button
-              v-if="!isOwnerUser(user) && !isSelf(user)"
+              v-if="!isOwnerUser(user) && user.role !== 'platform' && !isSelf(user)"
+              class="inline-flex items-center rounded-full border border-border bg-background p-1.5 text-muted-foreground shadow-sm active:scale-95 transition-all"
+              :title="user.status === 'disabled' ? '启用账号' : '停用账号'"
+              @click="handleToggleStatus(user)"
+            >
+              <Power v-if="user.status === 'disabled'" class="h-3.5 w-3.5" />
+              <PowerOff v-else class="h-3.5 w-3.5" />
+            </button>
+            <button
+              v-if="!isOwnerUser(user) && !isSelf(user) && !user.deletionProtected"
               class="inline-flex items-center gap-1 rounded-full border border-destructive/20 bg-destructive/5 px-2.5 py-1 text-xs text-destructive shadow-sm active:scale-95 transition-all"
               @click="handleDeleteOne(user)"
             >
@@ -643,7 +706,7 @@ onMounted(() => {
 
     <!-- 新建/编辑对话框 -->
     <UiDialog v-model:open="showEditDialog">
-      <UiDialogContent class="w-full max-w-[600px] max-h-[90vh] overflow-y-auto">
+      <UiDialogContent class="w-full sm:max-w-[760px] max-h-[90vh] overflow-y-auto">
         <UiDialogHeader>
           <UiDialogTitle>{{ dialogMode === 'add' ? '新建用户' : '修改用户' }}</UiDialogTitle>
           <UiDialogDescription v-if="dialogMode === 'add'">
@@ -652,255 +715,71 @@ onMounted(() => {
         </UiDialogHeader>
 
         <div class="grid gap-4 py-4">
-          <!-- 用户名 -->
-          <div class="grid gap-2">
-            <label class="text-sm font-medium">用户名 <span class="text-destructive">*</span></label>
-            <UiInput
-              v-model="editForm.userid"
-              placeholder="请输入用户名"
-              :disabled="dialogMode === 'edit'"
-              @input="checkUsernameDuplicate"
-            />
-            <p v-if="usernameDuplicate" class="text-xs text-destructive">此用户名已注册!</p>
-          </div>
+          <!-- 基本信息：用户名 / 手机号 / 真实名字 / 职务 两行两列 -->
+          <div class="grid items-start gap-4 sm:grid-cols-2">
+            <!-- 用户名 -->
+            <div class="grid gap-2">
+              <label class="text-sm font-medium">用户名 <span class="text-destructive">*</span></label>
+              <UiInput
+                v-model="editForm.userid"
+                placeholder="请输入用户名"
+                :disabled="dialogMode === 'edit'"
+                @input="checkUsernameDuplicate"
+              />
+              <p v-if="usernameDuplicate" class="text-xs text-destructive">此用户名已注册!</p>
+            </div>
 
-          <!-- 电话 -->
-          <div class="grid gap-2">
-            <label class="text-sm font-medium">手机号 <span class="text-destructive">*</span></label>
-            <UiInput v-model="editForm.phone" placeholder="请输入手机号" />
-            <p class="text-xs text-muted-foreground">手机号也可以作为登录账号使用</p>
-          </div>
+            <!-- 电话 -->
+            <div class="grid gap-2">
+              <label class="text-sm font-medium">手机号</label>
+              <UiInput v-model="editForm.phone" placeholder="请输入手机号" />
+              <p class="text-xs text-muted-foreground">选填，也可以作为登录账号使用</p>
+            </div>
 
-          <!-- 真实名字 -->
-          <div class="grid gap-2">
-            <label class="text-sm font-medium">真实名字</label>
-            <UiInput v-model="editForm.name" placeholder="请输入真实名字" />
-          </div>
+            <!-- 真实名字 -->
+            <div class="grid gap-2">
+              <label class="text-sm font-medium">真实名字</label>
+              <UiInput v-model="editForm.name" placeholder="请输入真实名字" />
+            </div>
 
-          <!-- 职务 -->
-          <div class="grid gap-2">
-            <label class="text-sm font-medium">职务 <span class="text-destructive">*</span></label>
-            <UiSelect v-model="editForm.title" @update:model-value="onTitleChange">
-              <UiSelectTrigger class="w-full">
-                <UiSelectValue placeholder="请选择职务" />
-              </UiSelectTrigger>
-              <UiSelectContent>
-                <UiSelectItem v-for="opt in titleOptions" :key="opt.value" :value="opt.value">
-                  {{ opt.label }}
-                </UiSelectItem>
-              </UiSelectContent>
-            </UiSelect>
+            <!-- 职务 -->
+            <div class="grid gap-2">
+              <label class="text-sm font-medium">职务 <span class="text-destructive">*</span></label>
+              <UiSelect v-model="editForm.title" @update:model-value="onTitleChange">
+                <UiSelectTrigger class="w-full">
+                  <UiSelectValue placeholder="请选择职务" />
+                </UiSelectTrigger>
+                <UiSelectContent>
+                  <UiSelectItem v-for="opt in titleOptions" :key="opt.value" :value="opt.value">
+                    {{ opt.label }}
+                  </UiSelectItem>
+                </UiSelectContent>
+              </UiSelect>
+            </div>
           </div>
 
           <!-- 权限选择 -->
           <div class="grid gap-2">
             <label class="text-sm font-medium">选择权限 <span class="text-destructive">*</span></label>
-            <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
-              <!-- 管理员 -->
+            <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2">
               <label
-                class="flex items-center gap-2 p-2 border rounded-lg cursor-pointer transition-all"
-                :class="{
-                  'bg-primary/10 border-primary': permissions.admin,
-                  'hover:border-primary/50': !permissions.admin,
-                }"
-              >
-                <input
-                  type="checkbox"
-                  class="h-4 w-4 rounded border-gray-300 text-primary focus:ring-primary"
-                  :checked="permissions.admin"
-                  @change="onAdminChange(($event.target as HTMLInputElement).checked)"
-                />
-                <span class="text-sm">管理员</span>
-              </label>
-
-              <!-- 业务 -->
-              <label
+                v-for="opt in permissionOptions"
+                :key="opt.id"
                 class="flex items-center gap-2 p-2 border rounded-lg transition-all"
                 :class="{
-                  'bg-primary/10 border-primary': permissions.operator,
-                  'hover:border-primary/50 cursor-pointer': !permissions.admin,
-                  'opacity-50 cursor-not-allowed': permissions.admin,
+                  'bg-primary/10 border-primary': permissions[opt.id],
+                  'hover:border-primary/50 cursor-pointer': !isPermissionDisabled(opt.id),
+                  'opacity-50 cursor-not-allowed': isPermissionDisabled(opt.id),
                 }"
               >
                 <input
                   type="checkbox"
-                  class="h-4 w-4 rounded border-gray-300 text-primary focus:ring-primary"
-                  :checked="permissions.operator"
-                  :disabled="permissions.admin"
-                  @change="permissions.operator = ($event.target as HTMLInputElement).checked"
+                  class="h-4 w-4 shrink-0 rounded border-gray-300 text-primary focus:ring-primary"
+                  :checked="permissions[opt.id]"
+                  :disabled="isPermissionDisabled(opt.id)"
+                  @change="onPermissionChange(opt.id, ($event.target as HTMLInputElement).checked)"
                 />
-                <span class="text-sm">业务</span>
-              </label>
-
-              <!-- 会计 -->
-              <label
-                class="flex items-center gap-2 p-2 border rounded-lg transition-all"
-                :class="{
-                  'bg-primary/10 border-primary': permissions.account,
-                  'hover:border-primary/50 cursor-pointer': !permissions.admin,
-                  'opacity-50 cursor-not-allowed': permissions.admin,
-                }"
-              >
-                <input
-                  type="checkbox"
-                  class="h-4 w-4 rounded border-gray-300 text-primary focus:ring-primary"
-                  :checked="permissions.account"
-                  :disabled="permissions.admin"
-                  @change="permissions.account = ($event.target as HTMLInputElement).checked"
-                />
-                <span class="text-sm">会计</span>
-              </label>
-
-              <!-- 统计 -->
-              <label
-                class="flex items-center gap-2 p-2 border rounded-lg transition-all"
-                :class="{
-                  'bg-primary/10 border-primary': permissions.statistics,
-                  'hover:border-primary/50 cursor-pointer': !permissions.admin,
-                  'opacity-50 cursor-not-allowed': permissions.admin,
-                }"
-              >
-                <input
-                  type="checkbox"
-                  class="h-4 w-4 rounded border-gray-300 text-primary focus:ring-primary"
-                  :checked="permissions.statistics"
-                  :disabled="permissions.admin"
-                  @change="permissions.statistics = ($event.target as HTMLInputElement).checked"
-                />
-                <span class="text-sm">统计</span>
-              </label>
-
-              <!-- 客户营业额 -->
-              <label
-                class="flex items-center gap-2 p-2 border rounded-lg transition-all"
-                :class="{
-                  'bg-primary/10 border-primary': permissions.custRevenue,
-                  'hover:border-primary/50 cursor-pointer': !permissions.admin,
-                  'opacity-50 cursor-not-allowed': permissions.admin,
-                }"
-              >
-                <input
-                  type="checkbox"
-                  class="h-4 w-4 rounded border-gray-300 text-primary focus:ring-primary"
-                  :checked="permissions.custRevenue"
-                  :disabled="permissions.admin"
-                  @change="permissions.custRevenue = ($event.target as HTMLInputElement).checked"
-                />
-                <span class="text-sm">客户营业额</span>
-              </label>
-
-              <!-- 车船营业额 -->
-              <label
-                class="flex items-center gap-2 p-2 border rounded-lg transition-all"
-                :class="{
-                  'bg-primary/10 border-primary': permissions.vesselRevenue,
-                  'hover:border-primary/50 cursor-pointer': !permissions.admin,
-                  'opacity-50 cursor-not-allowed': permissions.admin,
-                }"
-              >
-                <input
-                  type="checkbox"
-                  class="h-4 w-4 rounded border-gray-300 text-primary focus:ring-primary"
-                  :checked="permissions.vesselRevenue"
-                  :disabled="permissions.admin"
-                  @change="permissions.vesselRevenue = ($event.target as HTMLInputElement).checked"
-                />
-                <span class="text-sm">车船营业额</span>
-              </label>
-
-              <!-- 自有车管理 -->
-              <label
-                class="flex items-center gap-2 p-2 border rounded-lg transition-all"
-                :class="{
-                  'bg-primary/10 border-primary': permissions.selfVehicle,
-                  'hover:border-primary/50 cursor-pointer': !permissions.admin,
-                  'opacity-50 cursor-not-allowed': permissions.admin,
-                }"
-              >
-                <input
-                  type="checkbox"
-                  class="h-4 w-4 rounded border-gray-300 text-primary focus:ring-primary"
-                  :checked="permissions.selfVehicle"
-                  :disabled="permissions.admin"
-                  @change="permissions.selfVehicle = ($event.target as HTMLInputElement).checked"
-                />
-                <span class="text-sm">自有车管理</span>
-              </label>
-
-              <!-- 查看价格 -->
-              <label
-                class="flex items-center gap-2 p-2 border rounded-lg transition-all"
-                :class="{
-                  'bg-primary/10 border-primary': permissions.seePrice,
-                  'hover:border-primary/50 cursor-pointer': !permissions.admin,
-                  'opacity-50 cursor-not-allowed': permissions.admin,
-                }"
-              >
-                <input
-                  type="checkbox"
-                  class="h-4 w-4 rounded border-gray-300 text-primary focus:ring-primary"
-                  :checked="permissions.seePrice"
-                  :disabled="permissions.admin"
-                  @change="permissions.seePrice = ($event.target as HTMLInputElement).checked"
-                />
-                <span class="text-sm">查看价格</span>
-              </label>
-
-              <!-- 结算价格��作 -->
-              <label
-                class="flex items-center gap-2 p-2 border rounded-lg transition-all"
-                :class="{
-                  'bg-primary/10 border-primary': permissions.custSettle,
-                  'hover:border-primary/50 cursor-pointer': !permissions.admin,
-                  'opacity-50 cursor-not-allowed': permissions.admin,
-                }"
-              >
-                <input
-                  type="checkbox"
-                  class="h-4 w-4 rounded border-gray-300 text-primary focus:ring-primary"
-                  :checked="permissions.custSettle"
-                  :disabled="permissions.admin"
-                  @change="permissions.custSettle = ($event.target as HTMLInputElement).checked"
-                />
-                <span class="text-sm">客户结算</span>
-              </label>
-
-              <!-- 车船结算 -->
-              <label
-                class="flex items-center gap-2 p-2 border rounded-lg transition-all"
-                :class="{
-                  'bg-primary/10 border-primary': permissions.vesselSettle,
-                  'hover:border-primary/50 cursor-pointer': !permissions.admin,
-                  'opacity-50 cursor-not-allowed': permissions.admin,
-                }"
-              >
-                <input
-                  type="checkbox"
-                  class="h-4 w-4 rounded border-gray-300 text-primary focus:ring-primary"
-                  :checked="permissions.vesselSettle"
-                  :disabled="permissions.admin"
-                  @change="permissions.vesselSettle = ($event.target as HTMLInputElement).checked"
-                />
-                <span class="text-sm">车船结算</span>
-              </label>
-
-              <!-- 删除运单 -->
-              <label
-                class="flex items-center gap-2 p-2 border rounded-lg transition-all"
-                :class="{
-                  'bg-primary/10 border-primary': permissions.deleteInvoice,
-                  'hover:border-primary/50 cursor-pointer': !permissions.admin,
-                  'opacity-50 cursor-not-allowed': permissions.admin,
-                }"
-              >
-                <input
-                  type="checkbox"
-                  class="h-4 w-4 rounded border-gray-300 text-primary focus:ring-primary"
-                  :checked="permissions.deleteInvoice"
-                  :disabled="permissions.admin"
-                  @change="permissions.deleteInvoice = ($event.target as HTMLInputElement).checked"
-                />
-                <span class="text-sm">删除运单</span>
+                <span class="text-sm">{{ opt.label }}</span>
               </label>
             </div>
           </div>

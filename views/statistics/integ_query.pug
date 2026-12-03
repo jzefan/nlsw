@@ -109,9 +109,10 @@ block content
           th 目的地
           th 发运块数
           th#head-weight 发运重量
-          th 客户单价
-          th 南钢单价
-          th 应付单价
+          th.integrated-customer-price 客户单价
+          th.integrated-customer-price 南钢单价
+          th.integrated-customer-price 应付单价
+          th.integrated-vehicle-price 车上单价
           th 发货日期
           th 发货人
           th 运单号
@@ -130,3 +131,4 @@ block content
   script.
     var local_user = !{JSON.stringify(user)};
     var local_data = !{JSON.stringify(dData)};
+    var integratedPricePermissions = !{JSON.stringify(pricePermissions)};

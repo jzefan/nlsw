@@ -27,11 +27,12 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { getCompanies, getDestinations, getVehicles } from '@/services/api/data-dict.api'
 import { getIntegratedQuery } from '@/services/api/report.api'
 import { useAuthStore } from '@/stores/auth'
-import { hasPermission, isAdmin, PERMISSIONS } from '@/constants/permissions'
+import { PERMISSIONS } from '@/constants/permissions'
 
 const authStore = useAuthStore()
 const { user } = storeToRefs(authStore)
-const canSeePrice = computed(() => hasPermission(user.value?.privilege ?? [], PERMISSIONS.SEE_PRICE))
+const canSeeCustomerPrice = computed(() => user.value?.privilege.includes(PERMISSIONS.SEE_PRICE) ?? false)
+const canSeeVehiclePrice = computed(() => user.value?.privilege.includes(PERMISSIONS.SEE_VESSEL_PRICE) ?? false)
 
 // 设备检测
 const { isMobile } = useDevice()
@@ -194,30 +195,47 @@ function toExcelDateTimeMinute(date: string | Date | null | undefined): Date | s
 
 
 // Columns
+function getSettleState(bill: IntegratedQueryBill) {
+  const skipCustomer = (bill.price ?? 0) < 0
+  const skipCollection = (bill.collection_price ?? 0) < 0
+  if (bill.inv_settle_flag === 0) {
+    if (skipCustomer && skipCollection) return '客户，代收都不需要结算'
+    if (skipCustomer) return '客户不需要结算，代收未结算'
+    if (skipCollection) return '客户未结算，代收不需要结算'
+    return '客户，代收都未结算'
+  } else if (bill.inv_settle_flag === 1) {
+    if (skipCollection) return `客户已结算，代收不需要结算 - ${bill.status_2 || ''}`
+    return `客户已结算，代收未结算 - ${bill.status_2 || ''}`
+  } else if (bill.inv_settle_flag === 2) {
+    if (skipCustomer) return `客户不需要结算，代收已结算 - ${bill.status_2 || ''}`
+    return `代收已结算，客户未结算 - ${bill.status_2 || ''}`
+  } else if (bill.inv_settle_flag === 3) {
+    return `客户，代收付都已结算 - ${bill.status_2 || ''}`
+  }
+  return ''
+}
+
+const priceColumns = computed(() => {
+  const cols: { header: string, accessorKey: 'price' | 'collection_price' | 'veh_ves_price' | 'veh_price' }[] = []
+  if (canSeeCustomerPrice.value) {
+    cols.push(
+      { header: '客户单价', accessorKey: 'price' },
+      { header: '南钢单价', accessorKey: 'collection_price' },
+      { header: '应付单价', accessorKey: 'veh_ves_price' },
+    )
+  }
+  if (canSeeVehiclePrice.value && showDestForVessel.value && !showNotSent.value) {
+    cols.push({ header: '车上单价', accessorKey: 'veh_price' })
+  }
+  return cols
+})
+
 const columns = computed<ColumnDef<IntegratedQueryBill>[]>(() => {
   const cols: ColumnDef<IntegratedQueryBill>[] = [
     {
       id: 'settleStatus',
       header: '已配发的结算状态',
-      accessorFn: (row) => {
-        if (showNotSent.value) return ''
-        // Logic from integ_query.js
-        if (row.inv_settle_flag === 0) {
-          if (row.collection_price < 0 && row.price < 0) return '客户，代收都不需要结算'
-          if (row.price < 0) return '客户不需要结算，代收未结算'
-          if (row.collection_price < 0) return '客户未结算，代收不需要结算'
-          return '客户，代收都未结算'
-        } else if (row.inv_settle_flag === 1) {
-          if (row.collection_price < 0) return `客户已结算，代收不需要结算 - ${row.status_2 || ''}`
-          return `客户已结算，代收未结算 - ${row.status_2 || ''}`
-        } else if (row.inv_settle_flag === 2) {
-          if (row.price < 0) return `客户不需要结算，代收已结算 - ${row.status_2 || ''}`
-          return `代收已结算，客户未结算 - ${row.status_2 || ''}`
-        } else if (row.inv_settle_flag === 3) {
-          return `客户，代收付都已结算 - ${row.status_2 || ''}`
-        }
-        return ''
-      },
+      accessorFn: row => showNotSent.value ? '' : getSettleState(row),
     },
     {
       header: '提单状态',
@@ -299,14 +317,7 @@ const columns = computed<ColumnDef<IntegratedQueryBill>[]>(() => {
     },
   ]
 
-  // Privilege Check for Price Columns
-  if (canSeePrice.value) {
-    cols.push(
-      { header: '客户单价', accessorKey: 'price', meta: { fixedWidth: '80px' } },
-      { header: '南钢单价', accessorKey: 'collection_price', meta: { fixedWidth: '80px' } },
-      { header: '应付单价', accessorKey: 'veh_ves_price', meta: { fixedWidth: '80px' } },
-    )
-  }
+  cols.push(...priceColumns.value.map(col => ({ ...col, meta: { fixedWidth: '80px' } })))
 
   cols.push(
     { id: 'shipDate', header: '发货日期', accessorFn: (row) => formatDate(row.inv_ship_date || ''), meta: { fixedWidth: '100px' } },
@@ -408,25 +419,10 @@ async function handleExport() {
     const data = exportBills.map((bill) => {
       const w = bill.block_num > 0 ? bill.left_num * bill.weight : bill.left_num
 
-      const getSettleState = () => {
-        if (bill.inv_settle_flag === 0) {
-          if (bill.collection_price < 0 && bill.price < 0) return '客户，代收都不需要结算'
-          if (bill.price < 0) return '客户不需要结算，代收未结算'
-          if (bill.collection_price < 0) return '客户未结算，代收不需要结算'
-          return '客户，代收都未结算'
-        } else if (bill.inv_settle_flag === 1) {
-          if (bill.collection_price < 0) return `客户已结算，代收不需要结算 - ${bill.status_2 || ''}`
-          return `客户已结算，代收未结算 - ${bill.status_2 || ''}`
-        } else if (bill.inv_settle_flag === 2) {
-          if (bill.price < 0) return `客户不需要结算，代收已结算 - ${bill.status_2 || ''}`
-          return `代收已结算，客户未结算 - ${bill.status_2 || ''}`
-        } else if (bill.inv_settle_flag === 3) {
-          return `客户，代收付都已结算 - ${bill.status_2 || ''}`
-        }
-        return ''
-      }
-
-      const priceOrLabel = (v: number) => v < 0 ? '不需要结算' : toExcelNum(v)
+      const prices = priceColumns.value.map(({ accessorKey }) => {
+        const price = bill[accessorKey]
+        return (price ?? 0) < 0 ? '不需要结算' : toExcelNum(price)
+      })
 
       const row: any[] = []
 
@@ -441,16 +437,12 @@ async function handleExport() {
         row.push('')
         row.push(0)
         row.push(toExcelNum(w))
-        if (canSeePrice.value) {
-          row.push(priceOrLabel(bill.price))
-          row.push(priceOrLabel(bill.collection_price))
-          row.push(priceOrLabel(bill.veh_ves_price))
-        }
+        row.push(...prices)
         row.push('')
         row.push('')
         row.push('')
       } else {
-        row.push(getSettleState())
+        row.push(getSettleState(bill))
         row.push(bill.status)
         row.push(getOrder(bill.order_no, bill.order_item_no))
         row.push(bill.bill_no)
@@ -460,11 +452,7 @@ async function handleExport() {
         row.push(bill.ship_to)
         row.push(toExcelNum(bill.send_num))
         row.push(toExcelNum(bill.send_weight))
-        if (canSeePrice.value) {
-          row.push(priceOrLabel(bill.price))
-          row.push(priceOrLabel(bill.collection_price))
-          row.push(priceOrLabel(bill.veh_ves_price))
-        }
+        row.push(...prices)
         row.push(toExcelDateTimeMinute(bill.inv_ship_date))
         row.push(bill.inv_shipper)
         row.push(bill.inv_no)
@@ -486,7 +474,7 @@ async function handleExport() {
 
     const aoa = [headers, ...data]
     const weightSet = new Set(['发运重量', '重量'])
-    const amountSet = new Set(['客户单价', '南钢单价', '应付单价', '总价格'])
+    const amountSet = new Set(priceColumns.value.map(col => col.header))
     const columnFormats = headers.map((h) => weightSet.has(h) ? '0.000' : amountSet.has(h) ? '0.00' : null)
     await exportFromAOAWithPicker(aoa, `综合查询_${new Date().toISOString().slice(0, 10)}`, '综合查询', columnFormats, { freezeHeader: true, autoFilter: true })
   } catch (e: any) {
@@ -692,9 +680,6 @@ function updateShowDestForVessel(val: boolean) {
   showDestForVessel.value = val
 }
 
-// 权限检查
-const hasPrivilege = computed(() => isAdmin(user.value?.privilege ?? []))
-
 // Watchers for "Show Not Sent"
 watch(showNotSent, (val) => {
   if (val) {
@@ -812,7 +797,8 @@ function handlePageChange(p: number) {
     :vehicle-modes="vehicleModes"
     :page="page"
     :limit="limit"
-    :has-privilege="hasPrivilege"
+    :can-see-customer-price="canSeeCustomerPrice"
+    :can-see-vehicle-price="canSeeVehiclePrice"
     :search-billing-names="searchBillingNames"
     :search-vehicles-fn="searchVehiclesFn"
     :search-destinations-fn="searchDestinationsFn"

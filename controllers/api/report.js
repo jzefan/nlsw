@@ -5,7 +5,7 @@ const Settle = require('../../models/Settle');
 const Vehicle = require('../../models/Vehicle');
 const utils = require('../../controllers/utils');
 const { buildTenantQuery, isPlatformUser } = require('../../utils/tenant');
-const { hasPermission, PERMISSIONS } = require('../../utils/permissions');
+const { getIntegratedPricePermissions, filterIntegratedPrices } = require('../../utils/integrated-query-prices');
 
 // Helper to get start/end date
 function getStartEndDate(start, end, isDay) {
@@ -67,7 +67,7 @@ function copyBill(bill, binv, veh, vehMap) {
     obj.send_weight = veh.send_weight > 0
       ? veh.send_weight
       : (bill.block_num > 0 ? (veh.send_num || 0) * (bill.weight || 0) : 0);
-    obj.price = veh.veh_price;
+    obj.veh_price = veh.veh_price;
     obj.ship_to = binv.veh_ves_name;
     obj.ship_from = veh.veh_ship_from;
   } else {
@@ -319,17 +319,8 @@ exports.getIntegratedQuery = async function (req, res) {
     qDate = getStartEndDate(query.fDate1, query.fDate2, true);
   }
 
-  const user = req.user || {};
-  const canSeePrice = hasPermission(user.privilege, PERMISSIONS.SEE_PRICE);
-
-  // 无查看价格权限时，从结果中移除价格字段
-  function stripPriceFields(rows) {
-    if (canSeePrice) return rows;
-    return rows.map(row => {
-      const { price, collection_price, veh_ves_price, ...rest } = row;
-      return rest;
-    });
-  }
+  const pricePermissions = getIntegratedPricePermissions(req.user?.privilege);
+  const stripPriceFields = rows => filterIntegratedPrices(rows, pricePermissions);
 
   try {
     if (query.fType === 'invoice-first') {
@@ -654,7 +645,7 @@ exports.getIntegratedQuery = async function (req, res) {
                 }
               }
             },
-            price: '$binv.vehicles.veh_price',
+            veh_price: '$binv.vehicles.veh_price',
             ship_to: '$binv.veh_ves_name',
             ship_from: '$binv.vehicles.veh_ship_from',
           }});

@@ -18,6 +18,8 @@ interface Props {
   items: T[]
   settleMode?: string
   isPublic?: boolean
+  /** 无「查看车船价格」权限时隐藏金额合计 */
+  hideAmount?: boolean
   statistics?: {
     count: number
     totalNum: number
@@ -39,6 +41,7 @@ interface Emits {
 const props = withDefaults(defineProps<Props>(), {
   settleMode: '',
   isPublic: false,
+  hideAmount: false,
 })
 
 const emit = defineEmits<Emits>()
@@ -214,7 +217,7 @@ defineSlots<{
           <div class="flex items-center justify-between">
             <span class="text-muted-foreground">块数: <strong class="text-foreground">{{ stats.totalNum }}</strong></span>
             <span class="text-muted-foreground">重量: <strong class="text-foreground">{{ stats.totalWeight.toFixed(3) }}</strong> 吨</span>
-            <span class="text-muted-foreground">金额: <strong class="text-primary">¥{{ stats.totalAmount.toFixed(2) }}</strong></span>
+            <span v-if="!hideAmount" class="text-muted-foreground">金额: <strong class="text-primary">¥{{ stats.totalAmount.toFixed(2) }}</strong></span>
           </div>
         </div>
 

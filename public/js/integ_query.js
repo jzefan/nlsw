@@ -27,6 +27,10 @@ $(function () {
   var currDBData = [];
   var sDate, eDate;
 
+  function showVehiclePrice() {
+    return integratedPricePermissions.canSeeVehiclePrice && showDestForVessel && !showNotSent;
+  }
+
   var vehicleList = sort_pinyin(dbDictData.vehicles);
   var destList = sort_pinyin(dbDictData.destination);
   var billNameList = sort_pinyin(getAllList(false, dbDictData.company, "name"));
@@ -90,37 +94,27 @@ $(function () {
 
   elementEventRegister($('#filter'), 'click', function() { $('#filter-ui').toggle(); });
   elementEventRegister(btnExport, 'click', function() {
-    var columns = ["已配发结算状态", "提单状态", "订单号", "提单号", "开单名称", "车船号", "目的地", "发运块数", "发运重量", "客户单价", "南钢单价", "应付单价", "发货日期", "发货人", "运单号", "发货仓库", "牌号", "规格", "尺寸", "总块数", "总重量", "合同号", "销售部门", "创建日期", "创建人"]
-    if (local_user.privilege !== '11111111') {
-      columns = ["已配发结算状态", "提单状态", "订单号", "提单号", "开单名称", "车船号", "目的地", "发运块数", "发运重量", "发货日期", "发货人", "运单号", "发货仓库", "牌号", "规格", "尺寸", "总块数", "总重量", "合同号", "销售部门", "创建日期", "创建人"]
+    var priceColumns = [];
+    if (integratedPricePermissions.canSeeCustomerPrice) {
+      priceColumns.push(['客户单价', 'price'], ['南钢单价', 'collection_price'], ['应付单价', 'veh_ves_price']);
     }
+    if (showVehiclePrice()) priceColumns.push(['车上单价', 'veh_price']);
+    var columns = ['已配发结算状态', '提单状态', '订单号', '提单号', '开单名称', '车船号', '目的地', '发运块数', '发运重量']
+      .concat(priceColumns.map(function(column) { return column[0]; }),
+        ['发货日期', '发货人', '运单号', '发货仓库', '牌号', '规格', '尺寸', '总块数', '总重量', '合同号', '销售部门', '创建日期', '创建人']);
     var data = []
     if (showNotSent) {
       currDBData.forEach(function(bill) {
         var w = (bill.block_num > 0 ? (bill.left_num * bill.weight) : bill.left_num);
-        if (local_user.privilege === '11111111') {
-          data.push([
-            '', getStrByStatus(bill.status, bill.status), getOrder(bill.order_no, bill.order_item_no), bill.bill_no, bill.billing_name,
-            '', '', 0, 0, getStrValue(w), '', '', '', '', '',
-            bill.ship_warehouse ? bill.ship_warehouse : '', bill.brand_no ? bill.brand_no.replace(/,/g, '，') : "",
-            bill.thickness + '*' + bill.width + '*' + bill.len,
-            bill.size_type, bill.block_num, getStrValue(bill.total_weight),
-            bill.contract_no ? bill.contract_no : '',
-            bill.sales_dep ? bill.sales_dep : '',
-            date2Str(bill.create_date), bill.creater ? bill.creater : ''
-          ])
-        } else {
-          data.push([
-            '', getStrByStatus(bill.status, bill.status), getOrder(bill.order_no, bill.order_item_no), bill.bill_no, bill.billing_name,
-            '', '', 0, 0, getStrValue(w), '', '', 
-            bill.ship_warehouse ? bill.ship_warehouse : '', bill.brand_no ? bill.brand_no.replace(/,/g, '，') : "",
-            bill.thickness + '*' + bill.width + '*' + bill.len,
-            bill.size_type, bill.block_num, getStrValue(bill.total_weight),
-            bill.contract_no ? bill.contract_no : '',
-            bill.sales_dep ? bill.sales_dep : '',
-            date2Str(bill.create_date), bill.creater ? bill.creater : ''
-          ])
-        }
+        data.push([
+          '', getStrByStatus(bill.status, bill.status), getOrder(bill.order_no, bill.order_item_no), bill.bill_no, bill.billing_name,
+          '', '', 0, getStrValue(w)
+        ].concat(priceColumns.map(function() { return ''; }), [
+          '', '', '', bill.ship_warehouse || '', bill.brand_no ? bill.brand_no.replace(/,/g, '，') : '',
+          bill.thickness + '*' + bill.width + '*' + bill.len,
+          bill.size_type, bill.block_num, getStrValue(bill.total_weight),
+          bill.contract_no || '', bill.sales_dep || '', date2Str(bill.create_date), bill.creater || ''
+        ]));
       })
     } else {
       currDBData.forEach(function (bill) {
@@ -150,34 +144,16 @@ $(function () {
         }
 
         var name = (bill.ship_customer ? (bill.billing_name + "/" + bill.ship_customer) : bill.billing_name);
-        if (local_user.privilege === '11111111') {
-          data.push([
-            settleState, bill.status, getOrder(bill.order_no, bill.order_item_no), bill.bill_no, name,
-            bill.veh_ves_name, bill.ship_to, bill.send_num, getStrValue(bill.send_weight),
-            getStrValue(bill.price),
-            getStrValue(bill.collection_price),
-            getStrValue(bill.veh_ves_price),
-            date2Str(bill.inv_ship_date), bill.inv_shipper ? bill.inv_shipper : '', bill.inv_no ? bill.inv_no : "",
-            bill.ship_warehouse ? bill.ship_warehouse : '', bill.brand_no ? bill.brand_no.replace(/,/g, '，') : "",
-            bill.thickness + '*' + bill.width + '*' + bill.len,
-            bill.size_type, bill.block_num, getStrValue(bill.total_weight),
-            bill.contract_no ? bill.contract_no : '',
-            bill.sales_dep ? bill.sales_dep : '',
-              date2Str(bill.create_date), bill.creater ? bill.creater : ''
-          ])
-        } else {
-          data.push([
-            settleState, bill.status, getOrder(bill.order_no, bill.order_item_no), bill.bill_no, name,
-            bill.veh_ves_name, bill.ship_to, bill.send_num, getStrValue(bill.send_weight),
-            date2Str(bill.inv_ship_date), bill.inv_shipper ? bill.inv_shipper : '', bill.inv_no ? bill.inv_no : "",
-            bill.ship_warehouse ? bill.ship_warehouse : '', bill.brand_no ? bill.brand_no.replace(/,/g, '，') : "",
-            bill.thickness + '*' + bill.width + '*' + bill.len,
-            bill.size_type, bill.block_num, getStrValue(bill.total_weight),
-            bill.contract_no ? bill.contract_no : '',
-            bill.sales_dep ? bill.sales_dep : '',
-              date2Str(bill.create_date), bill.creater ? bill.creater : ''
-          ])
-        }
+        data.push([
+          settleState, bill.status, getOrder(bill.order_no, bill.order_item_no), bill.bill_no, name,
+          bill.veh_ves_name, bill.ship_to, bill.send_num, getStrValue(bill.send_weight)
+        ].concat(priceColumns.map(function(column) { return getStrValue(bill[column[1]]); }), [
+          date2Str(bill.inv_ship_date), bill.inv_shipper || '', bill.inv_no || '',
+          bill.ship_warehouse || '', bill.brand_no ? bill.brand_no.replace(/,/g, '，') : '',
+          bill.thickness + '*' + bill.width + '*' + bill.len,
+          bill.size_type, bill.block_num, getStrValue(bill.total_weight),
+          bill.contract_no || '', bill.sales_dep || '', date2Str(bill.create_date), bill.creater || ''
+        ]));
       })
     }
 
@@ -392,10 +368,10 @@ $(function () {
     totWeight = 0;
 
     var str = '<tr>';
-    var len = tableHead.find("th").length;
-    for (var i = 0; i < len; ++i) {
-      str += "<td>{" + i + "}</td>";
-    }
+    tableHead.find('th').each(function(i) {
+      var priceClass = $(this).attr('class')?.match(/integrated-(?:customer|vehicle)-price/);
+      str += (priceClass ? '<td class="' + priceClass[0] + '">' : '<td>') + '{' + i + '}</td>';
+    });
     str += "</tr>";
 
     if (showNotSent) {
@@ -404,7 +380,7 @@ $(function () {
         var w = (bill.block_num > 0 ? (bill.left_num * bill.weight) : bill.left_num);
         if (i < 500) {
           tableBody.append(str.format('', getStrByStatus(bill.status, bill.status), getOrder(bill.order_no, bill.order_item_no), bill.bill_no, bill.billing_name,
-            '', '', 0, 0, getStrValue(w), '', '', '', '', '',
+            '', '', 0, getStrValue(w), '', '', '', '', '', '', '',
             bill.ship_warehouse ? bill.ship_warehouse : '', bill.brand_no ? bill.brand_no : "",
             bill.thickness + '*' + bill.width + '*' + bill.len,
             bill.size_type, bill.block_num, getStrValue(bill.total_weight),
@@ -449,6 +425,7 @@ $(function () {
             getStrValue(bill.price),
             getStrValue(bill.collection_price),
             getStrValue(bill.veh_ves_price),
+            getStrValue(bill.veh_price),
             date2Str(bill.inv_ship_date), bill.inv_shipper ? bill.inv_shipper : '', bill.inv_no ? bill.inv_no : "",
             bill.ship_warehouse ? bill.ship_warehouse : '', bill.brand_no ? bill.brand_no : "",
             bill.thickness + '*' + bill.width + '*' + bill.len,
@@ -473,15 +450,8 @@ $(function () {
       $('#curr-number').text(bills.length);//tableBody.find("tr").length);
     }
 
-    if (local_user.privilege === '11111111') {
-      $('td:nth-child(10),th:nth-child(10)').show();
-      $('td:nth-child(11),th:nth-child(11)').show();
-      $('td:nth-child(12),th:nth-child(12)').show();
-    } else {
-      $('td:nth-child(10),th:nth-child(10)').hide();
-      $('td:nth-child(11),th:nth-child(11)').hide();
-      $('td:nth-child(12),th:nth-child(12)').hide();
-    }
+    $('.integrated-customer-price').toggle(integratedPricePermissions.canSeeCustomerPrice);
+    $('.integrated-vehicle-price').toggle(showVehiclePrice());
     $('#query-table').show();
     //if (showNotSent) {
     //  $.extend($.tablesorter.defaults, { theme: 'blue' });

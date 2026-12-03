@@ -727,9 +727,9 @@ async function handleShowDetail() {
 
         <!-- 数据表格（桌面端） -->
         <div class="hidden md:block border rounded-lg overflow-hidden">
-          <div class="overflow-x-auto">
+          <div class="overflow-x-auto max-h-[calc(100vh-320px)]">
             <table class="w-full text-sm">
-              <thead class="bg-muted/80">
+              <thead class="bg-muted/80 sticky top-0 z-10">
                 <tr class="border-b">
                   <th class="px-2 py-2 text-left w-8">
                     <input type="checkbox" class="h-4 w-4 cursor-pointer" :checked="allSelected" @change="toggleAll" />
@@ -948,9 +948,9 @@ async function handleShowDetail() {
 
         <!-- 数据表格（桌面端） -->
         <div class="hidden md:block border rounded-lg overflow-hidden">
-          <div class="overflow-x-auto">
+          <div class="overflow-x-auto max-h-[calc(100vh-320px)]">
             <table class="w-full text-sm">
-              <thead class="bg-muted/80">
+              <thead class="bg-muted/80 sticky top-0 z-10">
                 <tr class="border-b">
                   <th class="px-2 py-2 text-left w-8">
                     <input type="checkbox" class="h-4 w-4 cursor-pointer" :checked="allSelected" @change="toggleAll" />

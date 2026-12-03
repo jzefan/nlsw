@@ -116,11 +116,10 @@ watch(
 
 const { exportFromAOAWithPicker, exportWithBufferPicker, showExportDialog, exportFileName, confirmExport } = useExport()
 
-// 权限：有 seePrice 或 vesselSettle 都可以看到价格
-const hasPrivilegePrice = computed(
-  () =>
-    hasPermission(authStore.user?.privilege ?? [], PERMISSIONS.SEE_PRICE) ||
-    hasPermission(authStore.user?.privilege ?? [], PERMISSIONS.VESSEL_SETTLE),
+// 车船价格（单价/金额/导出/打印）只由「查看车船价格」控制：
+// 原来的「查看价格」已改名为「查看客户价格」，不再决定车船价格；车船结算权限本身也不再隐含看价。
+const hasPrivilegePrice = computed(() =>
+  hasPermission(authStore.user?.privilege ?? [], PERMISSIONS.SEE_VESSEL_PRICE),
 )
 
 // 对话框引用
@@ -2750,8 +2749,8 @@ function getExportRowValues(row: any, categoryMap = vehCategoryMap.value, includ
     row.ship_to || '',
     toExcelNum(row.send_num),
     toExcelNum(weight),
-    toExcelNum(price),
-    toExcelNum(price && weight ? price * weight : 0),
+    hasPrivilegePrice.value ? toExcelNum(price) : '***',
+    hasPrivilegePrice.value ? toExcelNum(price && weight ? price * weight : 0) : '***',
     toExcelDate(row.ship_date),
     toExcelDate(row.settle_date),
     toExcelDate(row.unship_date),
@@ -3611,7 +3610,7 @@ async function restoreFocusAfterUpload() {
             <template v-if="hasPrivilegePrice"> / ¥{{ formatNumber(selectedTotalAmount) }}</template>
           </span>
         </template>
-        <span v-if="showUnpayBlock" class="text-orange-600 font-medium">
+        <span v-if="showUnpayBlock && hasPrivilegePrice" class="text-orange-600 font-medium">
           未付: ¥{{ formatNumber(totalAmount - prePayment) }}
         </span>
 
@@ -3753,7 +3752,7 @@ async function restoreFocusAfterUpload() {
             已选: {{ formatSmart(selectedTotalWeight, '吨')
             }}<template v-if="hasPrivilegePrice"> / ¥{{ formatSmart(selectedTotalAmount, '元') }}</template>
           </span>
-          <span v-if="showUnpayBlock" class="text-orange-600 font-medium">
+          <span v-if="showUnpayBlock && hasPrivilegePrice" class="text-orange-600 font-medium">
             未付: ¥{{ formatSmart(totalAmount - prePayment, '元') }}
           </span>
         </div>
@@ -4683,7 +4682,7 @@ async function restoreFocusAfterUpload() {
       <VesselBatchPriceInputDialog ref="batchPriceInputDialog" @confirm="handleBatchPriceConfirm" />
       <VesselDelayInfoDialog ref="delayInfoDialog" @confirm="handleDelayInfoConfirm" />
       <VesselDetailDialog ref="detailDialog" />
-      <VesselPrintDialog ref="printDialog" @confirm="handlePrintConfirm" />
+      <VesselPrintDialog ref="printDialog" :show-price="hasPrivilegePrice" @confirm="handlePrintConfirm" />
       <VesselReceiptImageDialog ref="receiptImageDialog" @confirm="handleUploadReceiptConfirm" />
       <VesselUploadReceiptDialog ref="uploadReceiptDialog" @confirm="handleUploadReceiptConfirm" />
 
@@ -4794,6 +4793,7 @@ async function restoreFocusAfterUpload() {
         v-model:open="showBasket"
         :items="basketItems"
         :statistics="basketStatistics"
+        :hide-amount="!hasPrivilegePrice"
         :is-public="isPublic"
         @settle="handleSettleFromBasket"
         @remove="removeFromBasket"

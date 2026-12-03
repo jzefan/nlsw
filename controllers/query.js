@@ -20,6 +20,7 @@ var bunyan = require("bunyan");
 const fastcsv = require("fast-csv");
 const fs = require("fs");
 const { hasPermission, PERMISSIONS } = require("../utils/permissions");
+const { getIntegratedPricePermissions, filterIntegratedPrices } = require("../utils/integrated-query-prices");
 
 var logger = bunyan.createLogger({
   name: "XHT",
@@ -776,6 +777,8 @@ async function getDataFromInvoiceFirst(query) {
 
 exports.getInvoiceBill = async function (req, res) {
   var query = req.query;
+  const pricePermissions = getIntegratedPricePermissions(req.user?.privilege);
+  const sendBills = bills => res.json({ ok: true, bills: filterIntegratedPrices(bills, pricePermissions) });
   var obj = {};
   var bVeh = !utils.isEmpty(query.fVeh);
   var bDest = !utils.isEmpty(query.fDest);
@@ -828,7 +831,7 @@ exports.getInvoiceBill = async function (req, res) {
 
         const bills = await Bill.find(billQueryObj).lean().exec();
         if (bills && bills.length) {
-          res.json({ bills: combineBill(bills, db_invs), ok: true });
+          sendBills(combineBill(bills, db_invs));
         } else {
           res.json({ ok: false });
         }
@@ -907,16 +910,7 @@ exports.getInvoiceBill = async function (req, res) {
                   .select("bills status")
                   .lean()
                   .exec();
-                res.json({
-                  ok: true,
-                  bills: getBillArray(
-                    matchedBills,
-                    invoices,
-                    settles,
-                    query.fVeh,
-                    showVehicles,
-                  ),
-                });
+                sendBills(getBillArray(matchedBills, invoices, settles, query.fVeh, showVehicles));
               } else {
                 res.json({ ok: false });
               }
@@ -1025,16 +1019,7 @@ exports.getInvoiceBill = async function (req, res) {
             .select("bills status")
             .lean()
             .exec();
-          res.json({
-            ok: true,
-            bills: getBillArray(
-              bills,
-              invoices,
-              settles,
-              query.fVeh,
-              showVehicles,
-            ),
-          });
+          sendBills(getBillArray(bills, invoices, settles, query.fVeh, showVehicles));
         } else {
           res.json({ ok: false });
         }
@@ -1078,7 +1063,7 @@ exports.getInvoiceBill = async function (req, res) {
 
           const bills = await Bill.find(obj).lean().exec();
           if (showUnsend) {
-            res.json({ ok: true, bills: bills });
+            sendBills(bills);
           } else {
             var invNoList = utils.getAllList(true, bills, "invoices", "inv_no");
             if (invNoList.length) {
@@ -1092,21 +1077,9 @@ exports.getInvoiceBill = async function (req, res) {
                 .select("bills status")
                 .lean()
                 .exec();
-              res.json({
-                ok: true,
-                bills: getBillArray(
-                  bills,
-                  db_invs,
-                  settles,
-                  query.fVeh,
-                  showVehicles,
-                ),
-              });
+              sendBills(getBillArray(bills, db_invs, settles, query.fVeh, showVehicles));
             } else {
-              res.json({
-                ok: true,
-                bills: getBillArray(bills, [], [], query.fVeh, showVehicles),
-              });
+              sendBills(getBillArray(bills, [], [], query.fVeh, showVehicles));
             }
           }
         } else {
@@ -1241,7 +1214,7 @@ function copyBill(bill, binv, veh) {
     obj.veh_ves_name = veh.veh_name;
     obj.send_num = veh.send_num;
     obj.send_weight = veh.send_weight;
-    obj.price = veh.veh_price;
+    obj.veh_price = veh.veh_price;
     obj.ship_to = binv.veh_ves_name;
     obj.ship_from = veh.veh_ship_from;
   } else {

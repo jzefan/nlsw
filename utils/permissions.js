@@ -13,7 +13,8 @@ const PERMISSIONS = {
   CUST_REVENUE: 'custRevenue',
   VESSEL_REVENUE: 'vesselRevenue',
   SELF_VEHICLE: 'selfVehicle',
-  SEE_PRICE: 'seePrice',
+  SEE_PRICE: 'seePrice',            // 查看客户价格
+  SEE_VESSEL_PRICE: 'seeVesselPrice', // 查看车船价格（车船结算的价格列/导出/打印）
   CUST_SETTLE: 'custSettle',
   VESSEL_SETTLE: 'vesselSettle',
 };

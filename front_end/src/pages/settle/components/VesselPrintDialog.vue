@@ -9,6 +9,9 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 
 const emit = defineEmits(['confirm'])
 
+// showPrice=false：没有「查看车船价格」权限时，单价/总价/合计金额都不出现在清单里
+const props = withDefaults(defineProps<{ showPrice?: boolean }>(), { showPrice: true })
+
 const visible = ref(false)
 const printData = ref<any[]>([])
 const totalWeight = ref(0)
@@ -215,10 +218,10 @@ defineExpose({ open })
                   <TableHead class="text-right">
                     发运重量
                   </TableHead>
-                  <TableHead class="text-right">
+                  <TableHead v-if="props.showPrice" class="text-right">
                     单价
                   </TableHead>
-                  <TableHead class="text-right">
+                  <TableHead v-if="props.showPrice" class="text-right">
                     总价格
                   </TableHead>
                   <TableHead>发货日期</TableHead>
@@ -237,10 +240,10 @@ defineExpose({ open })
                   <TableCell class="text-right">
                     {{ row.weight }}
                   </TableCell>
-                  <TableCell class="text-right">
+                  <TableCell v-if="props.showPrice" class="text-right">
                     {{ row.unitPrice }}
                   </TableCell>
-                  <TableCell class="text-right">
+                  <TableCell v-if="props.showPrice" class="text-right">
                     {{ row.totalPrice }}
                   </TableCell>
                   <TableCell>{{ row.shipDate }}</TableCell>
@@ -259,11 +262,11 @@ defineExpose({ open })
                 <span class="font-bold">总重量:</span>
                 <span class="font-bold">{{ formatNumber(totalWeight) }}</span>
               </div>
-              <div class="flex justify-between gap-8">
+              <div v-if="props.showPrice" class="flex justify-between gap-8">
                 <span class="font-bold">价格:</span>
                 <span class="font-bold">{{ formatNumber(totalAmount) }}</span>
               </div>
-              <div class="flex justify-between gap-8">
+              <div v-if="props.showPrice" class="flex justify-between gap-8">
                 <span class="font-bold">未付款:</span>
                 <span class="font-bold">{{ formatNumber(unpaidAmount) }}</span>
               </div>

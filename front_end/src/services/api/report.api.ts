@@ -35,9 +35,10 @@ export interface IntegratedQueryBill {
   ship_to?: string
   send_num: number
   send_weight: number
-  price: number
-  collection_price: number
-  veh_ves_price: number
+  price?: number
+  collection_price?: number
+  veh_ves_price?: number
+  veh_price?: number
   inv_ship_date?: string
   inv_shipper?: string
   inv_no?: string

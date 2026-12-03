@@ -8,6 +8,7 @@ const { migrateBinaryToArray } = require('../../utils/privilege-migration');
 const { getBillImportCarrierRule, sanitizeBillImportCarrierRule } = require('../../utils/tenant-settings');
 const secrets = require('../../config/secrets');
 const { hasProtectedIdentity, hasProtectedPrivileges, hasProtectedCredentials, bumpSessionVersion, identityVersionFilter, changePasswordWithCas } = require('../../utils/user-security');
+const { isDeletionProtected, findUserBusinessRecords } = require('../../utils/user-deletion');
 const mongoose = require('mongoose');
 const { isAllowedOrigin } = require('../../middleware/requireSameOrigin');
 const { buildPersonLabels } = require('../../utils/person-label');
@@ -319,6 +320,9 @@ exports.getUserMgr = async (req, res) => {
       privilege: Array.isArray(u.privilege) ? u.privilege : migrateBinaryToArray(u.privilege),
       role: u.role || 'member',
       payrollRoles: Array.isArray(u.payrollRoles) ? u.payrollRoles : [],
+      // 前端据此把「删除」置灰，别让人点了必然 403
+      deletionProtected: isDeletionProtected(u),
+      status: u.status === 'disabled' ? 'disabled' : 'active',
     }));
 
     res.json({ ok: true, data: uData });
@@ -382,10 +386,16 @@ exports.postUserMgr = async (req, res) => {
     } else if (action === 'delete') {
       const uid = req.body.userid;
       const target = await User.findOne({ ...tenantQuery, userid: uid }).exec();
-      if (target && hasProtectedIdentity(target)) {
-        return res.status(403).json({ ok: false, message: '不能删除受保护的员工、管理员或薪资用户' });
+      // 带管理权/涉薪/审批身份的账号不许删（接管风险）；普通员工再查是否已有业务记录
+      if (target && isDeletionProtected(target)) {
+        return res.status(403).json({ ok: false, message: '不能删除主账号、管理员或薪资/审批账号' });
       }
       if (target) {
+        const records = await findUserBusinessRecords(target._id);
+        if (records.length > 0) {
+          const detail = records.map(item => `${item.label}${item.count}条`).join('、');
+          return res.status(403).json({ ok: false, message: `该账号已有${detail}，不能删除` });
+        }
         const deleted = await User.deleteOne(identityVersionFilter(target, tenantQuery));
         if ((deleted.deletedCount ?? deleted.n) !== 1) return res.status(409).json({ ok: false, message: '用户身份已变化，请刷新后重试' });
       }
@@ -440,6 +450,30 @@ exports.postUserMgr = async (req, res) => {
       user.profile.name = modData.name;
       user.profile.phone = modData.phone;
       if (String(user._id) === String(req.user._id)) await refreshSession(req, user);
+      res.json({ ok: true });
+
+    } else if (action === 'set-status') {
+      // 停用/启用：给「已离职但留着考勤工资数据」的账号一个出口，不删数据、只禁登录。
+      const { userid, status } = req.body;
+      if (status !== 'active' && status !== 'disabled') {
+        return res.status(400).json({ ok: false, message: '状态值无效' });
+      }
+      const target = await User.findOne({ ...tenantQuery, userid }).exec();
+      if (!target) return res.status(404).json({ ok: false, message: '用户未找到' });
+      if (target.role === 'owner' || target.role === 'platform') {
+        return res.status(403).json({ ok: false, message: '主账号与平台账号不能停用' });
+      }
+      if (String(target._id) === String(req.user?._id)) {
+        return res.status(403).json({ ok: false, message: '不能停用自己的账号' });
+      }
+      // sessionVersion +1 让已登录的浏览器在下一次请求时失效（passport 校验 sessionVersion 与 status）
+      const write = await User.updateOne(identityVersionFilter(target, tenantQuery), {
+        $set: { status },
+        $inc: { sessionVersion: 1, securityIdentityVersion: 1 },
+      });
+      if ((write.modifiedCount ?? write.nModified) !== 1) {
+        return res.status(409).json({ ok: false, message: '用户资料已被并发修改，请刷新后重试' });
+      }
       res.json({ ok: true });
 
     } else {

@@ -16,6 +16,7 @@ let OrderPlan = require("../models/OrderPlan");
 let utils = require("./utils");
 let bunyan = require("bunyan");
 const { hasPermission, PERMISSIONS } = require("../utils/permissions");
+const { getIntegratedPricePermissions } = require("../utils/integrated-query-prices");
 
 let logger = bunyan.createLogger({
   name: "XHT",
@@ -2868,6 +2869,7 @@ exports.getIntegratedQuery = async function (req, res) {
       title: "统计和报表",
       curr_page: "综合查询",
       curr_page_name: "查询",
+      pricePermissions: getIntegratedPricePermissions(req.user?.privilege),
       bMultiSelect: true,
       bTableSort: true,
       dData: data,

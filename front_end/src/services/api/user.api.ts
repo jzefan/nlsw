@@ -10,6 +10,10 @@ export interface User {
   phone: string
   privilege: string[]
   role?: 'platform' | 'owner' | 'member'
+  /** 管理员/主账号/薪资/审批身份：不可删除（后端判定，前端据此置灰删除按钮） */
+  deletionProtected?: boolean
+  /** disabled = 已停用（不能登录，数据保留） */
+  status?: 'active' | 'disabled'
 }
 
 export interface UserFormData {
@@ -80,6 +84,15 @@ export async function deleteUser(userid: string) {
   const response = await axiosInstance.post('/user_mgr', {
     act: 'delete',
     userid,
+  })
+  return response.data
+}
+
+// 停用 / 启用账号（不删数据，只禁登录）
+export async function setUserStatus(data: { userid: string, status: 'active' | 'disabled' }) {
+  const response = await axiosInstance.post('/user_mgr', {
+    act: 'set-status',
+    ...data,
   })
   return response.data
 }

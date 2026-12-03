@@ -9,6 +9,7 @@ var { isAdmin } = require("../utils/permissions");
 var { isStandalone, getDeployMode, getStandaloneCompany } = require("../utils/deploy-mode");
 var { getBillImportCarrierRule } = require("../utils/tenant-settings");
 var { hasProtectedIdentity, hasProtectedPrivileges, hasProtectedCredentials, bumpSessionVersion, changePasswordWithCas, identityVersionFilter } = require("../utils/user-security");
+var { isDeletionProtected, findUserBusinessRecords } = require("../utils/user-deletion");
 var { migrateBinaryToArray } = require("../utils/privilege-migration");
 var { isGeneralManagerTitle } = require("../utils/user-title");
 
@@ -710,10 +711,16 @@ exports.postUserMgr = async function (req, res) {
     var uid = req.body.userid;
     try {
       const target = await User.findOne(legacyUserQuery(req, { userid: uid }));
-      if (target && hasProtectedIdentity(target)) {
-        return res.status(403).json({ ok: false, response: "不能删除受保护的员工、管理员或薪资用户" });
+      // 与 /user_mgr API 同一口径：管理权/涉薪/审批身份不许删，普通员工需无业务记录
+      if (target && isDeletionProtected(target)) {
+        return res.status(403).json({ ok: false, response: "不能删除主账号、管理员或薪资/审批账号" });
       }
       if (target) {
+        const records = await findUserBusinessRecords(target._id);
+        if (records.length > 0) {
+          const detail = records.map(item => `${item.label}${item.count}条`).join("、");
+          return res.status(403).json({ ok: false, response: `该账号已有${detail}，不能删除` });
+        }
         const deleted = await User.deleteOne(identityVersionFilter(target, legacyUserQuery(req, {})));
         if ((deleted.deletedCount ?? deleted.n) !== 1) return res.status(409).json({ ok: false, response: "用户身份已变化，请刷新后重试" });
       }

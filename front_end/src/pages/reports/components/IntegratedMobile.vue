@@ -48,7 +48,8 @@ const props = defineProps<{
   vehicleModes: string[]
   page: number
   limit: number
-  hasPrivilege: boolean
+  canSeeCustomerPrice: boolean
+  canSeeVehiclePrice: boolean
   searchBillingNames: (search: string, limit: number, page: number) => Promise<any>
   searchVehiclesFn: (search: string, limit: number, page: number) => Promise<any>
   searchDestinationsFn: (search: string, limit: number, page: number) => Promise<any>
@@ -153,16 +154,18 @@ function getSettleStatusColor(bill: IntegratedQueryBill) {
 // 获取结算状态
 function getSettleStatus(bill: IntegratedQueryBill) {
   if (props.showNotSent) return ''
+  const skipCustomer = (bill.price ?? 0) < 0
+  const skipCollection = (bill.collection_price ?? 0) < 0
   if (bill.inv_settle_flag === 0) {
-    if (bill.collection_price < 0 && bill.price < 0) return '客户、代收都不需结算'
-    if (bill.price < 0) return '客户不需结算，代收未结算'
-    if (bill.collection_price < 0) return '客户未结算，代收不需结算'
+    if (skipCustomer && skipCollection) return '客户、代收都不需结算'
+    if (skipCustomer) return '客户不需结算，代收未结算'
+    if (skipCollection) return '客户未结算，代收不需结算'
     return '客户、代收都未结算'
   } else if (bill.inv_settle_flag === 1) {
-    if (bill.collection_price < 0) return '客户已结算，代收不需结算'
+    if (skipCollection) return '客户已结算，代收不需结算'
     return '客户已结算，代收未结算'
   } else if (bill.inv_settle_flag === 2) {
-    if (bill.price < 0) return '客户不需结算，代收已结算'
+    if (skipCustomer) return '客户不需结算，代收已结算'
     return '代收已结算，客户未结算'
   } else if (bill.inv_settle_flag === 3) {
     return '客户、代收都已结算'
@@ -440,18 +443,22 @@ function getSendWeight(bill: IntegratedQueryBill) {
           </div>
 
           <!-- 价格信息（需要权限） -->
-          <div v-if="hasPrivilege" class="grid grid-cols-3 gap-2 pt-1.5 border-t">
-            <div>
+          <div v-if="canSeeCustomerPrice || (canSeeVehiclePrice && bill.veh_price != null)" class="grid grid-cols-3 gap-2 pt-1.5 border-t">
+            <div v-if="canSeeCustomerPrice">
               <span class="text-muted-foreground">客户价：</span>
               <span class="text-blue-600 font-medium">{{ bill.price }}</span>
             </div>
-            <div>
+            <div v-if="canSeeCustomerPrice">
               <span class="text-muted-foreground">南钢价：</span>
               <span class="text-green-600 font-medium">{{ bill.collection_price }}</span>
             </div>
-            <div>
+            <div v-if="canSeeCustomerPrice">
               <span class="text-muted-foreground">应付价：</span>
               <span class="text-red-600 font-medium">{{ bill.veh_ves_price }}</span>
+            </div>
+            <div v-if="canSeeVehiclePrice && bill.veh_price != null">
+              <span class="text-muted-foreground">车上单价：</span>
+              <span class="font-medium">{{ bill.veh_price }}</span>
             </div>
           </div>
 
