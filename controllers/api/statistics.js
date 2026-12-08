@@ -6,6 +6,7 @@ const utils = require('../../controllers/utils');
 const { buildTenantQuery, isPlatformUser } = require('../../utils/tenant');
 const { normalizeStringArrayParam } = require('../../utils/query-params');
 const { isAdmin: isAdminPrivilege } = require('../../utils/permissions');
+const { vesselAmount, vesselAmountExpr } = require('../../utils/vessel-price');
 
 // 财务月日期解析：YYYY-MM → 上月26日 00:00:00 ~ 本月25日 23:59:59
 function parseFiscalDateRange(startYM, endYM) {
@@ -435,10 +436,9 @@ exports.getDashboardStatistics = async function (req, res) {
                 _id: '$vehicle_vessel_name',
                 weight: { $sum: '$total_weight' },
                 // vessel_price 恒为「元/吨」单价（Invoice.price_mode 只记录入方式，不参与换算）
+                // 例外：发运重量为 0 的打包价存的是总价，金额即该值本身
                 total_price: {
-                  $sum: {
-                    $multiply: [{ $ifNull: ['$vessel_price', 0] }, { $ifNull: ['$total_weight', 0] }]
-                  }
+                  $sum: vesselAmountExpr('$vessel_price', '$total_weight', '$price_mode')
                 }
               }
             },
@@ -468,10 +468,9 @@ exports.getDashboardStatistics = async function (req, res) {
                 _id: '$bills.vehicles.veh_name',
                 weight: { $sum: '$_innerWeight' },
                 total_price: {
-                  $sum: {
-                    // veh_price 恒为「元/吨」单价（vehicles[].price_mode 只记录入方式，不参与换算）
-                    $multiply: [{ $ifNull: ['$bills.vehicles.veh_price', 0] }, '$_innerWeight']
-                  }
+                  // veh_price 恒为「元/吨」单价（vehicles[].price_mode 只记录入方式，不参与换算）
+                  // 例外：发运重量为 0 的打包价存的是总价，金额即该值本身
+                  $sum: vesselAmountExpr('$bills.vehicles.veh_price', '$_innerWeight', '$bills.vehicles.price_mode')
                 }
               }
             },

@@ -8,6 +8,11 @@ const Tenant = require("../../models/Tenant");
 const utils = require("../utils");
 const { buildTenantQuery, isPlatformUser } = require("../../utils/tenant");
 const { normalizeStringArrayParam } = require("../../utils/query-params");
+const {
+  vesselAmount,
+  vesselAmountExpr,
+  vesselSinglePriceExpr,
+} = require("../../utils/vessel-price");
 
 function getBillRecordWeight(bill, invRecord) {
   return bill.block_num > 0
@@ -35,14 +40,16 @@ function buildCustomerNameExpr() {
   };
 }
 
-function buildMainRecordSinglePriceExpr() {
+function buildMainRecordSinglePriceExpr(weightExpr) {
   // 应付单价优先级：vessel_price（Invoice 级别） > veh_ves_price（提单级别）
   // vessel_price 恒为「元/吨」单价：用户可能按打包价录入，但落库前已换算成单价，
   // Invoice.price_mode 只表示录入方式，**不参与换算**（历史实现曾按 price_mode 再除一次重量，已移除）。
+  // 唯一例外：发运重量为 0 时按打包价录入，vessel_price 存的是总价、没有单价，此处返回 0。
+  // 判据里的「重量」必须与金额乘数用同一个表达式（这一行的实际发运量），不能用运单汇总的 total_weight。
   return {
     $cond: [
       { $gt: [{ $ifNull: ["$vessel_price", 0] }, 0] },
-      "$vessel_price",
+      vesselSinglePriceExpr("$vessel_price", weightExpr, "$price_mode"),
       // 无 vessel_price 时 fallback 到提单级别的 veh_ves_price
       { $ifNull: ["$billDoc.invoices.veh_ves_price", 0] },
     ],
@@ -66,8 +73,6 @@ function buildReceivableSinglePriceExpr() {
 }
 
 function buildMainDetailPipeline(invMatch, vehNames) {
-  const mainSinglePriceExpr = buildMainRecordSinglePriceExpr();
-  const receivableSinglePriceExpr = buildReceivableSinglePriceExpr();
   const sendWeightExpr = {
     $cond: [
       { $gt: [{ $ifNull: ["$billDoc.block_num", 0] }, 0] },
@@ -78,6 +83,23 @@ function buildMainDetailPipeline(invMatch, vehNames) {
         ],
       },
       { $ifNull: ["$billDoc.invoices.weight", 0] },
+    ],
+  };
+  const mainSinglePriceExpr = buildMainRecordSinglePriceExpr(sendWeightExpr);
+  const receivableSinglePriceExpr = buildReceivableSinglePriceExpr();
+  // 应付金额：有 vessel_price 时走它，否则用提单级 veh_ves_price × 重量。
+  // 判据与金额乘数必须是**同一个重量**（这一行的实际发运量），不能换成运单汇总的 total_weight
+  // —— 两者在全库大量记录上并不相等，换成汇总值会出现「判据说无重量、乘数却有重量」的矛盾。
+  const payableAmountExpr = {
+    $cond: [
+      { $gt: [{ $ifNull: ["$vessel_price", 0] }, 0] },
+      vesselAmountExpr("$vessel_price", sendWeightExpr, "$price_mode"),
+      {
+        $multiply: [
+          { $ifNull: ["$billDoc.invoices.veh_ves_price", 0] },
+          sendWeightExpr,
+        ],
+      },
     ],
   };
 
@@ -120,13 +142,9 @@ function buildMainDetailPipeline(invMatch, vehNames) {
           $multiply: [receivableSinglePriceExpr, sendWeightExpr],
         },
         receivable_single_price: receivableSinglePriceExpr,
-        price: {
-          $multiply: [mainSinglePriceExpr, sendWeightExpr],
-        },
+        price: payableAmountExpr,
         single_price: mainSinglePriceExpr,
-        payable_price: {
-          $multiply: [mainSinglePriceExpr, sendWeightExpr],
-        },
+        payable_price: payableAmountExpr,
         payable_single_price: mainSinglePriceExpr,
         send_num: { $ifNull: ["$billDoc.invoices.num", 0] },
         send_weight: sendWeightExpr,
@@ -163,6 +181,10 @@ function buildInnerDetailPipeline(invMatch, vehNames, drayageRate = 0) {
       },
     ],
   };
+  const vehPriceExpr = { $ifNull: ["$billDoc.invoices.vehicles.veh_price", 0] };
+  const vehModeExpr = "$billDoc.invoices.vehicles.price_mode";
+  const innerPayableExpr = vesselAmountExpr(vehPriceExpr, innerWeightExpr, vehModeExpr);
+  const innerSinglePriceExpr = vesselSinglePriceExpr(vehPriceExpr, innerWeightExpr, vehModeExpr);
 
   return [
     { $match: invMatch },
@@ -226,20 +248,10 @@ function buildInnerDetailPipeline(invMatch, vehNames, drayageRate = 0) {
           $multiply: [receivableSinglePriceExpr, innerWeightExpr],
         },
         receivable_single_price: receivableSinglePriceExpr,
-        price: {
-          $multiply: [
-            { $ifNull: ["$billDoc.invoices.vehicles.veh_price", 0] },
-            innerWeightExpr,
-          ],
-        },
-        single_price: { $ifNull: ["$billDoc.invoices.vehicles.veh_price", 0] },
-        payable_price: {
-          $multiply: [
-            { $ifNull: ["$billDoc.invoices.vehicles.veh_price", 0] },
-            innerWeightExpr,
-          ],
-        },
-        payable_single_price: { $ifNull: ["$billDoc.invoices.vehicles.veh_price", 0] },
+        price: innerPayableExpr,
+        single_price: innerSinglePriceExpr,
+        payable_price: innerPayableExpr,
+        payable_single_price: innerSinglePriceExpr,
         send_num: { $ifNull: ["$billDoc.invoices.vehicles.send_num", 0] },
         send_weight: innerWeightExpr,
         ship_date: "$ship_date",
@@ -371,7 +383,7 @@ exports.getVesselRevenueData = async (req, res) => {
 
     const db_invs = await Invoice.find(invQuery)
       .select(
-        "waybill_no vehicle_vessel_name ship_date bills total_weight vessel_price selfOwned",
+        "waybill_no vehicle_vessel_name ship_date bills total_weight vessel_price price_mode selfOwned",
       )
       .lean()
       .exec();
@@ -433,12 +445,13 @@ exports.getVesselRevenueData = async (req, res) => {
           bill.collection_price > 0 ? bill.collection_price * weight : 0;
         if (invInBill.price > 0) revenue += invInBill.price * weight;
 
-        // 应付单价（与明细 mainSinglePriceExpr 一致）
-        let payableSinglePrice = invInBill.veh_ves_price || 0;
-        if (inv.vessel_price > 0) {
-          payableSinglePrice = inv.vessel_price; // vessel_price 恒为元/吨
-        }
-        const payable = payableSinglePrice * weight;
+        // 应付金额（与明细 payable_price 一致）：vessel_price 恒为元/吨，
+        // 但发运重量为 0 的打包价存的是总价，此时金额就是它本身。
+        // 判据与乘数用同一个 weight（这一行的实际发运量），不用运单汇总的 total_weight。
+        const payable =
+          inv.vessel_price > 0
+            ? vesselAmount(inv.vessel_price, weight, inv.price_mode)
+            : (invInBill.veh_ves_price || 0) * weight;
 
         if (isShip) {
           meta.hasShip = true;
@@ -464,8 +477,8 @@ exports.getVesselRevenueData = async (req, res) => {
             const innerRevenue = drayageRate > 0 ? drayageRate * innerWeight : 0;
             data.vhRevenue += innerRevenue;
 
-            // 车运到船应付：使用内部车辆的 veh_price
-            const innerPayable = veh.veh_price > 0 ? veh.veh_price * innerWeight : 0;
+            // 车运到船应付：使用内部车辆的 veh_price（无重量打包价时该值即总价）
+            const innerPayable = vesselAmount(veh.veh_price, innerWeight, veh.price_mode);
 
             const subVehCategory = vehObject[veh.veh_name]?.category;
             if (subVehCategory === "自有") {

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { toast } from 'vue-sonner'
 
 import { formatNumber } from '@/utils/format'
@@ -11,7 +11,7 @@ import { Label } from '@/components/ui/label'
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
 import * as settleApi from '@/services/api/settle.api'
 
-import { inputToUnitPrice, priceModeFromDb, priceModeToDb, unitPriceToInput } from '../price-mode'
+import { inputToUnitPrice, priceAmount, priceModeFromDb, priceModeToDb, unitPriceToInput } from '../price-mode'
 
 import type { PriceMode } from '../types'
 
@@ -39,6 +39,9 @@ let lastRenderedPrice = ''
 function currentWeight() {
   return forVessel.value ? (invoiceData.value?.total_weight || 0) : (vehInfo.value?.weight || 0)
 }
+
+// 发运重量为 0：没有吨数可换算，只能按打包价录入，此时打包价就是这笔的总价
+const isZeroWeight = computed(() => !(currentWeight() > 0))
 
 // 写入显示值并记下基准
 function setPriceDisplay(unitPrice: number, mode: PriceMode) {
@@ -77,7 +80,8 @@ function open(inv: any, isVessel: boolean, inner?: string) {
 
   if (forVessel.value) {
     // 主运单：按上次的输入方式回显（vessel_price 存的是单价，打包价只是显示）
-    priceMode.value = priceModeFromDb(inv.price_mode)
+    // 重量为 0 时没有吨数可换算，只允许打包价（存的就是总价）
+    priceMode.value = isZeroWeight.value ? 'bale' : priceModeFromDb(inv.price_mode)
     remark.value = inv.price_remark || ''
     setPriceDisplay(inv.vessel_price || 0, priceMode.value)
   }
@@ -86,7 +90,7 @@ function open(inv: any, isVessel: boolean, inner?: string) {
     const vehObj = makeVehInfo(inv)
     if (vehObj && vehObj[inner]) {
       vehInfo.value = vehObj[inner]
-      priceMode.value = priceModeFromDb(vehObj[inner].price_mode)
+      priceMode.value = isZeroWeight.value ? 'bale' : priceModeFromDb(vehObj[inner].price_mode)
       remark.value = vehObj[inner].price_remark || ''
       setPriceDisplay(vehObj[inner].price || 0, priceMode.value)
     }
@@ -113,16 +117,13 @@ async function handleConfirm() {
   const weight = currentWeight()
   const unitPrice = price === -1 ? -1 : currentUnitPrice()
 
-  if (priceMode.value === 'bale' && !(weight > 0)) {
-    toast.warning('发运重量为 0，无法按打包价换算')
-    return
-  }
+  // 重量为 0 时按打包价录入的即是总价，没有单价可换算，直接落库（不拦截）
 
   try {
     saving.value = true
 
     // price 字段后端不读，仅作记录
-    const totalPrice = priceMode.value === 'bale' ? price : unitPrice * weight
+    const totalPrice = price === -1 ? -1 : priceAmount(unitPrice, weight, priceMode.value)
     const priceData: any[] = [{
       wno: forVessel.value ? invoiceData.value.waybill_no : innerNo.value,
       price: totalPrice,
@@ -203,7 +204,7 @@ defineExpose({ open })
           <div class="col-span-3">
             <RadioGroup v-model="priceMode" class="flex gap-4">
               <div class="flex items-center space-x-2">
-                <RadioGroupItem id="mode-unit" value="unit" />
+                <RadioGroupItem id="mode-unit" value="unit" :disabled="isZeroWeight" />
                 <Label html-for="mode-unit">每吨单价</Label>
               </div>
               <div class="flex items-center space-x-2">
@@ -211,6 +212,9 @@ defineExpose({ open })
                 <Label html-for="mode-bale">打包价</Label>
               </div>
             </RadioGroup>
+            <div v-if="isZeroWeight" class="text-[11px] text-amber-600 mt-1">
+              发运重量为 0，只能按打包价录入，该金额即本单总价
+            </div>
           </div>
         </div>
 
@@ -220,7 +224,12 @@ defineExpose({ open })
             <Label class="text-right pt-2">{{ invoiceData?.vehicle_vessel_name || '车船号' }}</Label>
             <div class="col-span-3">
               <InputGroup>
-                <InputGroupInput v-model="priceValue" type="number" placeholder="请输入价格" step="0.01" />
+                <InputGroupInput
+                  v-model="priceValue"
+                  type="number"
+                  :placeholder="isZeroWeight ? '请输入总价' : '请输入价格'"
+                  step="0.01"
+                />
                 <InputGroupAddon align="inline-end">
                   <InputGroupText>¥</InputGroupText>
                 </InputGroupAddon>
@@ -244,7 +253,13 @@ defineExpose({ open })
             <Label class="text-right pt-2">{{ vehInfo?.name || '车辆' }}</Label>
             <div class="col-span-3">
               <InputGroup>
-                <InputGroupInput v-model="priceValue" type="number" placeholder="请输入价格" step="0.01" :disabled="vehInfo?.price < 0" />
+                <InputGroupInput
+                  v-model="priceValue"
+                  type="number"
+                  :placeholder="isZeroWeight ? '请输入总价' : '请输入价格'"
+                  step="0.01"
+                  :disabled="vehInfo?.price < 0"
+                />
                 <InputGroupAddon align="inline-end">
                   <InputGroupText>¥</InputGroupText>
                 </InputGroupAddon>

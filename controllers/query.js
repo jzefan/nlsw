@@ -21,6 +21,7 @@ const fastcsv = require("fast-csv");
 const fs = require("fs");
 const { hasPermission, PERMISSIONS } = require("../utils/permissions");
 const { getIntegratedPricePermissions, filterIntegratedPrices } = require("../utils/integrated-query-prices");
+const vesselPriceUtils = require("../utils/vessel-price");
 
 var logger = bunyan.createLogger({
   name: "XHT",
@@ -183,8 +184,12 @@ exports.getInvoiceReport = async function (req, res) {
           db_invs.forEach(function (inv) {
             var isVessel = false;
             var customer_price = 0;
-            var veh_price =
-              inv.vessel_price > 0 ? inv.vessel_price * inv.total_weight : 0;
+            // 应付总额：单价×重量；发运重量为 0 的打包价存的是总价，直接取该值
+            var veh_price = vesselPriceUtils.vesselAmount(
+              inv.vessel_price,
+              inv.total_weight,
+              inv.price_mode
+            );
 
             inv.bills.forEach(function (b) {
               for (var i = 0; i < bills.length; ++i) {
@@ -215,8 +220,10 @@ exports.getInvoiceReport = async function (req, res) {
             });
 
             if (!isVessel) {
-              var c = customer_price / inv.total_weight;
-              var v = veh_price / inv.total_weight;
+              // 重量为 0 时除不出单价，返回 0（避免 NaN / Infinity）
+              var hasWeight = (inv.total_weight || 0) > 0;
+              var c = hasWeight ? customer_price / inv.total_weight : 0;
+              var v = hasWeight ? veh_price / inv.total_weight : 0;
               prices[inv.waybill_no] = {
                 cust_price: c,
                 veh_price: v,

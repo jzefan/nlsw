@@ -6,6 +6,7 @@ const Vehicle = require('../../models/Vehicle');
 const utils = require('../../controllers/utils');
 const { buildTenantQuery, isPlatformUser } = require('../../utils/tenant');
 const { getIntegratedPricePermissions, filterIntegratedPrices } = require('../../utils/integrated-query-prices');
+const { vesselAmount, vesselSinglePriceExpr } = require('../../utils/vessel-price');
 
 // Helper to get start/end date
 function getStartEndDate(start, end, isDay) {
@@ -666,7 +667,8 @@ exports.getIntegratedQuery = async function (req, res) {
             veh_ves_price: {
               $cond: {
                 if: { $gt: [{ $ifNull: ['$vessel_price', 0] }, 0] },
-                then: '$vessel_price',
+                // 无重量打包价存的是总价，没有单价可显示（返回 0 = 未录入单价）
+                then: vesselSinglePriceExpr('$vessel_price', '$total_weight', '$price_mode'),
                 else: '$binv.veh_ves_price'
               }
             },
@@ -770,7 +772,8 @@ exports.getInvoiceReport = async function (req, res) {
       const prices = {};
       db_invs.forEach(function (inv) {
         let customer_price = 0;
-        let veh_price = inv.vessel_price > 0 ? inv.vessel_price * inv.total_weight : 0;
+        // 应付总额：单价×重量；发运重量为 0 的打包价存的是总价，直接取该值
+        const veh_total = vesselAmount(inv.vessel_price, inv.total_weight, inv.price_mode);
 
         inv.bills.forEach(function (b) {
           const bill = bills.find(item => String(item._id) === String(b.bill_id));
@@ -789,8 +792,10 @@ exports.getInvoiceReport = async function (req, res) {
           }
         });
 
-        const c = customer_price / inv.total_weight;
-        const v = veh_price / inv.total_weight;
+        // 重量为 0 时除不出单价，返回 0（避免 NaN / Infinity 传到前端）
+        const hasWeight = (inv.total_weight || 0) > 0;
+        const c = hasWeight ? customer_price / inv.total_weight : 0;
+        const v = hasWeight ? veh_total / inv.total_weight : 0;
         prices[inv.waybill_no] = {
           cust_price: utils.toFixedNumber(c, 3),
           veh_price: utils.toFixedNumber(v, 3),

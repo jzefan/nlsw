@@ -7,6 +7,8 @@ import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 
+import { isLumpSumPrice, priceAmount, priceModeFromDb } from '../price-mode'
+
 const emit = defineEmits(['confirm'])
 
 // showPrice=false：没有「查看车船价格」权限时，单价/总价/合计金额都不出现在清单里
@@ -36,21 +38,22 @@ function open(selectedRows: any[]) {
 
     const isSubItem = row.isSubItem
 
-    // 计算重量和价格
+    // 计算重量和价格（无重量打包价存的是总价，没有单价可显示）
     const weight = isSubItem ? row.send_weight : row.total_weight
+    const mode = priceModeFromDb(row.price_mode)
     let price = 0
     let unitPrice = '无'
 
     if (isSubItem) {
       if (row.price >= 0) {
-        price = row.price * row.send_weight
-        unitPrice = formatNumber(row.price)
+        price = priceAmount(row.price, row.send_weight, mode)
+        unitPrice = isLumpSumPrice(row.price, row.send_weight, mode) ? '无' : formatNumber(row.price)
       }
     }
     else {
       if (row.vessel_price >= 0) {
-        price = row.vessel_price * row.total_weight
-        unitPrice = formatNumber(row.vessel_price)
+        price = priceAmount(row.vessel_price, row.total_weight, mode)
+        unitPrice = isLumpSumPrice(row.vessel_price, row.total_weight, mode) ? '无' : formatNumber(row.vessel_price)
       }
     }
 

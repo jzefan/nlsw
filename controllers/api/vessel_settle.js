@@ -206,6 +206,7 @@ exports.getInvoiceSettleVessel = async (req, res) => {
             $project: {
               total_weight: 1,
               vessel_price: 1,
+              price_mode: 1,
               charge_cash: 1,
               charge_oil: 1,
               vessel_settle_state: 1,
@@ -220,6 +221,7 @@ exports.getInvoiceSettleVessel = async (req, res) => {
               "bills.vehicles.send_weight": 1,
               "bills.vehicles.send_num": 1,
               "bills.vehicles.veh_price": 1,
+              "bills.vehicles.price_mode": 1,
               "bills.vehicles.inner_waybill_no": 1,
               "bills.vehicles.veh_ship_from": 1,
               inner_settle: 1,
@@ -343,7 +345,9 @@ exports.applyApproximateTotalWeightFilter = applyApproximateTotalWeightFilter;
 // 更新价格
 // 口径约定（重要）：vessel_price / vehicles[].veh_price 恒为「元/吨」单价，
 // price_mode 只记录用户这次用的是「每吨单价(0)」还是「打包价(1)」，用于下次打开价格输入时回显，
-// 不参与任何金额换算（金额一律 = 单价 × 重量）。前端 priceData[].mode 与之一致。
+// 不参与任何金额换算（金额一律 = 单价 × 重量）。
+// 唯一例外：发运重量为 0 时没有吨数可换算，只能按打包价录入，此时该打包价本身就是总价，
+// 原样存进 vessel_price / veh_price（price_mode=1 标记），金额口径见 utils/vessel-price.js。
 exports.updateVesselPrice = async (req, res) => {
   try {
     const { wnoList, priceData } = req.body;
@@ -361,8 +365,13 @@ exports.updateVesselPrice = async (req, res) => {
       );
       if (!invoice) continue;
 
+      // 兜底：NaN / Infinity 不能落库（重量为 0 时误做除法会产生 Infinity）
+      const unitPrice = Number.isFinite(Number(pd.unitPrice))
+        ? Number(pd.unitPrice)
+        : 0;
+
       if (pd.inner === 0) {
-        invoice.vessel_price = pd.unitPrice;
+        invoice.vessel_price = unitPrice;
         // 记住输入方式（老客户端不发 mode 时保留原值，不清零）
         if (pd.mode !== undefined && pd.mode !== null) {
           invoice.price_mode = Number(pd.mode) === 1 ? 1 : 0;
@@ -376,14 +385,14 @@ exports.updateVesselPrice = async (req, res) => {
             billSyncMap.set(billIdStr, new Map());
           billSyncMap.get(billIdStr).set(`main:${invoice.waybill_no}`, {
             invNo: invoice.waybill_no,
-            vehVesPrice: pd.unitPrice,
+            vehVesPrice: unitPrice,
           });
         });
       } else {
         invoice.bills.forEach((bill) => {
           bill.vehicles.forEach((veh) => {
             if (veh.inner_waybill_no === pd.wno) {
-              veh.veh_price = pd.unitPrice;
+              veh.veh_price = unitPrice;
               if (pd.mode !== undefined && pd.mode !== null) {
                 veh.price_mode = Number(pd.mode) === 1 ? 1 : 0;
               }
@@ -395,7 +404,7 @@ exports.updateVesselPrice = async (req, res) => {
               billSyncMap
                 .get(billIdStr)
                 .set(pd.wno, {
-                  price: pd.unitPrice,
+                  price: unitPrice,
                   invNo: invoice.waybill_no,
                 });
             }

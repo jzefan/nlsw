@@ -11,7 +11,7 @@ import { Label } from '@/components/ui/label'
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
 import * as settleApi from '@/services/api/settle.api'
 
-import { inputToUnitPrice, priceModeFromDb, priceModeToDb, unitPriceToInput } from '../price-mode'
+import { inputToUnitPrice, priceAmount, priceModeFromDb, priceModeToDb, unitPriceToInput } from '../price-mode'
 
 import type { PriceMode } from '../types'
 
@@ -103,7 +103,7 @@ function open(selected: any[], innerNos: string[], allRecords: any[]) {
       shipFrom: record.ship_from || '',
       shipTo: record.ship_to || '',
       totalWeight: record.total_weight,
-      totalPrice: record.vessel_price > 0 ? record.vessel_price * record.total_weight : 0,
+      totalPrice: priceAmount(record.vessel_price || 0, record.total_weight, priceModeFromDb(record.price_mode)),
       price: record.vessel_price || 0,
       priceInput: '',
       exactUnitPrice: 0,
@@ -126,12 +126,14 @@ function open(selected: any[], innerNos: string[], allRecords: any[]) {
     let vehPrice = 0
     let vehName = ''
     let priceRemark = ''
+    let vehMode = 0
 
     inv.bills?.forEach((bill: any) => {
       bill.vehicles?.forEach((veh: any) => {
         if (veh.inner_waybill_no === innerNo) {
           aggregatedWeight += veh.send_weight
           vehPrice = veh.veh_price || 0
+          vehMode = veh.price_mode || 0
           vehName = veh.veh_name
           priceRemark = veh.price_remark || ''
         }
@@ -146,7 +148,7 @@ function open(selected: any[], innerNos: string[], allRecords: any[]) {
         shipFrom: inv.ship_from || '',
         shipTo: inv.ship_to || '',
         totalWeight: aggregatedWeight,
-        totalPrice: vehPrice > 0 ? vehPrice * aggregatedWeight : 0,
+        totalPrice: priceAmount(vehPrice, aggregatedWeight, priceModeFromDb(vehMode)),
         price: vehPrice,
         priceInput: '',
         exactUnitPrice: 0,
@@ -191,6 +193,8 @@ async function handleConfirm() {
     selectedRecords.value.forEach((record) => {
       const group = vesselGroups.value.find((g) => g.wno === record.waybill_no)
       if (!group || !group.priceInput) return
+      // 发运重量为 0 的只能按打包价录入；每吨单价算不出金额，跳过不提交
+      if (priceMode.value === 'unit' && !(group.totalWeight > 0)) return
 
       const price = Number.parseFloat(group.priceInput)
       if (isNaN(price) || (price < 0 && price !== -1)) return
@@ -216,6 +220,8 @@ async function handleConfirm() {
 
       const group = vehicleGroups.value.find((g) => g.wno === innerNo)
       if (!group || !group.priceInput) return
+      // 同上：发运重量为 0 的只能按打包价录入
+      if (priceMode.value === 'unit' && !(group.totalWeight > 0)) return
 
       const price = Number.parseFloat(group.priceInput)
       if (isNaN(price) || (price < 0 && price !== -1)) return
@@ -367,7 +373,10 @@ defineExpose({ open })
                 {{ group.shipFrom }} → {{ group.shipTo }}
               </span>
               <span class="text-muted-foreground text-xs">{{ formatNumber(group.totalWeight) }}吨</span>
-              <span v-if="priceMode === 'unit' && group.priceInput" class="text-xs text-blue-600 whitespace-nowrap">
+              <span v-if="priceMode === 'unit' && !(group.totalWeight > 0)" class="text-xs text-amber-600 whitespace-nowrap">
+                重量为 0，请改用打包价
+              </span>
+              <span v-if="priceMode === 'unit' && group.priceInput && group.totalWeight" class="text-xs text-blue-600 whitespace-nowrap">
                 ¥{{ formatNumber(parseFloat(group.priceInput) * group.totalWeight) }}
               </span>
               <span
@@ -382,8 +391,9 @@ defineExpose({ open })
                 <InputGroupInput
                   v-model="group.priceInput"
                   type="number"
-                  :placeholder="priceMode === 'unit' ? '单价(元/吨)' : '打包价(元)'"
+                  :placeholder="priceMode === 'unit' ? '单价(元/吨)' : (group.totalWeight > 0 ? '打包价(元)' : '总价(元)')"
                   step="0.001"
+                  :disabled="priceMode === 'unit' && !(group.totalWeight > 0)"
                 />
                 <InputGroupAddon align="inline-end">
                   <InputGroupText>¥</InputGroupText>
@@ -409,7 +419,10 @@ defineExpose({ open })
                 {{ group.shipFrom }} → {{ group.shipTo }}
               </span>
               <span class="text-muted-foreground text-xs">{{ formatNumber(group.totalWeight) }}吨</span>
-              <span v-if="priceMode === 'unit' && group.priceInput" class="text-xs text-blue-600 whitespace-nowrap">
+              <span v-if="priceMode === 'unit' && !(group.totalWeight > 0)" class="text-xs text-amber-600 whitespace-nowrap">
+                重量为 0，请改用打包价
+              </span>
+              <span v-if="priceMode === 'unit' && group.priceInput && group.totalWeight" class="text-xs text-blue-600 whitespace-nowrap">
                 ¥{{ formatNumber(parseFloat(group.priceInput) * group.totalWeight) }}
               </span>
               <span
@@ -424,8 +437,9 @@ defineExpose({ open })
                 <InputGroupInput
                   v-model="group.priceInput"
                   type="number"
-                  :placeholder="priceMode === 'unit' ? '单价(元/吨)' : '打包价(元)'"
+                  :placeholder="priceMode === 'unit' ? '单价(元/吨)' : (group.totalWeight > 0 ? '打包价(元)' : '总价(元)')"
                   step="0.001"
+                  :disabled="priceMode === 'unit' && !(group.totalWeight > 0)"
                 />
                 <InputGroupAddon align="inline-end">
                   <InputGroupText>¥</InputGroupText>

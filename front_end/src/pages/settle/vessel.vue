@@ -79,6 +79,7 @@ import VesselPrintDialog from './components/VesselPrintDialog.vue'
 import VesselReceiptImageDialog from './components/VesselReceiptImageDialog.vue'
 import VesselUploadReceiptDialog from './components/VesselUploadReceiptDialog.vue'
 import { useSettleBasket } from './composables/useSettleBasket'
+import { isLumpSumPrice, priceAmount, priceModeFromDb } from './price-mode'
 import { hasPermission, PERMISSIONS } from '@/constants/permissions'
 
 type LocalDirectoryHandle = any
@@ -1352,7 +1353,10 @@ function calcSummaryFromRecords(records: any[]) {
     // 主行统计
     if (!hideMainRow) {
       rowCount++
-      if (inv.vessel_price >= 0) ta += inv.vessel_price * inv.total_weight
+      // 金额口径：单价×重量；发运重量为 0 的打包价存的是总价，金额即该值
+      if (inv.vessel_price >= 0) {
+        ta += priceAmount(inv.vessel_price, inv.total_weight, priceModeFromDb(inv.price_mode))
+      }
       tw += inv.total_weight
       pp += (inv.charge_cash || 0) + (inv.charge_oil || 0)
       if (!isVessel) tsw += inv.total_weight
@@ -1375,7 +1379,9 @@ function calcSummaryFromRecords(records: any[]) {
       keys.forEach((key) => {
         const v = vehObj[key]
         rowCount++
-        if (v.price >= 0) ta += v.price * v.weight
+        if (v.price >= 0) {
+          ta += priceAmount(v.price, v.weight, priceModeFromDb(v.price_mode))
+        }
         tw += v.weight
         pp += (v.charge_cash || 0) + (v.charge_oil || 0)
         if (inv.vessel_settle_state === '已结算') tsw += v.weight
@@ -1511,7 +1517,8 @@ function buildTableData() {
     // 更新统计（隐藏主行时不计入统计；后端分页模式由 calcSummaryFromRecords 计算）
     if (!hideMainRow && summaryRecords.value.length === 0) {
       if (inv.vessel_price >= 0) {
-        const price = inv.vessel_price * inv.total_weight
+        // 发运重量为 0 的打包价存的是总价，金额即该值
+        const price = priceAmount(inv.vessel_price, inv.total_weight, priceModeFromDb(inv.price_mode))
         totalAmount.value += price
       }
       totalWeight.value += inv.total_weight
@@ -1544,7 +1551,7 @@ function buildTableData() {
         // 更新统计（后端分页模式由 calcSummaryFromRecords 计算）
         if (summaryRecords.value.length === 0) {
           if (veh.price >= 0) {
-            totalAmount.value += veh.price * veh.weight
+            totalAmount.value += priceAmount(veh.price, veh.weight, priceModeFromDb(veh.price_mode))
           }
           totalWeight.value += veh.weight
           prePayment.value += (veh.charge_cash || 0) + (veh.charge_oil || 0)
@@ -1624,9 +1631,10 @@ function buildMainRow(
     priceText = '无'
     priceColor = 'text-gray-400'
   } else if (inv.vessel_price > 0) {
-    const price = inv.vessel_price * inv.total_weight
-    priceText = formatNumber(price)
-    unitPrice = formatNumber(inv.vessel_price)
+    const mode = priceModeFromDb(inv.price_mode)
+    priceText = formatNumber(priceAmount(inv.vessel_price, inv.total_weight, mode))
+    // 无重量打包价存的是总价，没有单价可显示
+    unitPrice = isLumpSumPrice(inv.vessel_price, inv.total_weight, mode) ? '无' : formatNumber(inv.vessel_price)
     priceColor = 'text-blue-600'
   }
 
@@ -1736,9 +1744,10 @@ function buildSubRow(
     priceText = '无'
     priceColor = 'text-gray-400'
   } else if (veh.price > 0) {
-    const price = veh.price * veh.weight
-    priceText = formatNumber(price)
-    unitPrice = formatNumber(veh.price)
+    const mode = priceModeFromDb(veh.price_mode)
+    priceText = formatNumber(priceAmount(veh.price, veh.weight, mode))
+    // 无重量打包价存的是总价，没有单价可显示
+    unitPrice = isLumpSumPrice(veh.price, veh.weight, mode) ? '无' : formatNumber(veh.price)
     priceColor = 'text-blue-600'
   }
 
@@ -1791,6 +1800,7 @@ function buildSubRow(
     chargeText,
     statusHtml,
     price: veh.price,
+    price_mode: veh.price_mode || 0,
     state: veh.state,
     ticket_no: veh.ticket_no,
   }
@@ -1830,6 +1840,7 @@ function makeVehInfo(invoice: any) {
             num: veh.send_num,
             weight: veh.send_weight,
             price: veh.veh_price || 0,
+            price_mode: veh.price_mode || 0,
             ship_from: veh.veh_ship_from,
             state: '未结算',
             date: null,
@@ -1850,6 +1861,7 @@ function makeVehInfo(invoice: any) {
         num: veh.send_num,
         weight: veh.send_weight,
         price: veh.veh_price || 0,
+        price_mode: veh.price_mode || 0,
         ship_from: veh.veh_ship_from,
         state: '未结算',
         date: null,
@@ -2041,16 +2053,28 @@ function calcSelectedSummary() {
       if (row.isSubItem) {
         selectedTotalWeight.value += row.send_weight || 0
         if (row.price >= 0) {
-          selectedTotalAmount.value += row.price * row.send_weight
+          selectedTotalAmount.value += priceAmount(row.price, row.send_weight, priceModeFromDb(row.price_mode))
         }
       } else {
         selectedTotalWeight.value += row.total_weight || 0
         if (row.vessel_price >= 0) {
-          selectedTotalAmount.value += row.vessel_price * row.total_weight
+          selectedTotalAmount.value += priceAmount(row.vessel_price, row.total_weight, priceModeFromDb(row.price_mode))
         }
       }
     }
   })
+}
+
+// 结算篮价格文本：常规显示「单价/总价」；
+// 无重量打包价存的是总价、没有单价，只显示总价。
+function basketPriceText(item: any) {
+  const price = item.vessel_price || 0
+  const weight = item.send_weight || 0
+  const mode = priceModeFromDb(item.price_mode)
+  if (isLumpSumPrice(price, weight, mode)) {
+    return formatNumber(price)
+  }
+  return `${formatNumber(price)}/${formatNumber(priceAmount(price, weight, mode))}`
 }
 
 // Watch selected records
@@ -2749,8 +2773,8 @@ function getExportRowValues(row: any, categoryMap = vehCategoryMap.value, includ
     row.ship_to || '',
     toExcelNum(row.send_num),
     toExcelNum(weight),
-    hasPrivilegePrice.value ? toExcelNum(price) : '***',
-    hasPrivilegePrice.value ? toExcelNum(price && weight ? price * weight : 0) : '***',
+    hasPrivilegePrice.value ? (isLumpSumPrice(price, weight, priceModeFromDb(row.price_mode)) ? '' : toExcelNum(price)) : '***',
+    hasPrivilegePrice.value ? toExcelNum(priceAmount(price, weight, priceModeFromDb(row.price_mode))) : '***',
     toExcelDate(row.ship_date),
     toExcelDate(row.settle_date),
     toExcelDate(row.unship_date),
@@ -4819,7 +4843,7 @@ async function restoreFocusAfterUpload() {
             :weight="`${formatNumber(item.send_weight)}吨`"
             :price="
               hasPrivilegePrice
-                ? `${formatNumber(item.vessel_price || 0)}/${formatNumber((item.vessel_price || 0) * item.send_weight)}`
+                ? basketPriceText(item)
                 : undefined
             "
             price-class="text-blue-600"
@@ -4860,7 +4884,7 @@ async function restoreFocusAfterUpload() {
               <span>{{ item.ship_from }} → {{ item.ship_to }}</span>
               <span>{{ formatNumber(item.send_weight) }}吨</span>
               <span v-if="item.vessel_price" class="text-blue-600"
-                >¥{{ formatNumber(item.vessel_price * item.send_weight) }}</span
+                >¥{{ formatNumber(priceAmount(item.vessel_price || 0, item.send_weight, priceModeFromDb(item.price_mode))) }}</span
               >
             </div>
           </div>
