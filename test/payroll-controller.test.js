@@ -936,6 +936,35 @@ test('薪资统计的考勤块：请假没按天分摊的人不算旷工（缺�
   assert.equal(attendance.totals.leaveUnreconciled, true, '界面要能提示有请假单的分摊明细待复核');
 });
 
+test('薪资统计的考勤块：加班以导入为准，没提过加班申请但导入过的人也计入', async t => {
+  const tenantId = id(), employeeId = id(), otherId = id();
+  const fixture = attendanceStatisticsFixture({
+    tenantId, employeeId, otherId,
+    ledger: (target, other) => {
+      const rows = [
+        // 导入 5 小时 = 300 分钟，盖过已批申请单的 180 分钟
+        { employeeId: target, expectedMinutes: 12_000, actualMinutes: 11_000, confirmationState: 'confirmed', importOvertimeWeekdayMinutes: 300, importOvertimeSaturdayMinutes: 0, importOvertimeSundayMinutes: 0 },
+        // 这人没有任何申请单，只在台账里导入过周六 2 小时
+        { employeeId: other, expectedMinutes: 12_000, actualMinutes: 12_000, confirmationState: 'confirmed', importOvertimeWeekdayMinutes: 0, importOvertimeSaturdayMinutes: 120, importOvertimeSundayMinutes: 0 },
+      ];
+      return { status: 'closed', rows, closedSnapshot: { rows } };
+    },
+  });
+  const financeUser = { _id: id(), tenantId, status: 'active', mustChangePassword: false, payrollRoles: ['finance'] };
+  t.mock.method(PayrollStatement, 'find', filter => query(filter['payments.paidAt'] ? [] : fixture.statements));
+  t.mock.method(AttendanceRequest, 'find', () => query(fixture.requests));
+  t.mock.method(AttendanceMonthLedger, 'findOne', () => query(fixture.ledger));
+  t.mock.method(Tenant, 'findById', () => query({ settings: {} }));
+  // 测试账号/薪资开关过滤走 User.find：这里两个都是真实员工，别把人剔掉
+  t.mock.method(User, 'find', () => query([{ _id: employeeId, userid: 'real-a', profile: { name: '张三' } }, { _id: otherId, userid: 'real-b', profile: { name: '李四' } }]));
+
+  const res = response();
+  await payroll.getStatistics({ user: financeUser, tenantId, query: { period: 'month', value: '2026-09' } }, res);
+
+  const attendance = res.body.data.attendance;
+  assert.equal(attendance.totals.overtimeMinutes, 420, '300（导入盖过申请单 180）+ 120（只有导入）');
+});
+
 /**
  * 回归护栏：工资条相关列表必须排除平台管理员账号（role: 'platform'）。
  * 平台账号是 SaaS 运营方的人，不是本公司员工 —— 出现在工资表里是错的。

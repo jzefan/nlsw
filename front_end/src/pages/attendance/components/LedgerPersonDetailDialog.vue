@@ -9,7 +9,7 @@ import { Badge } from '@/components/ui/badge'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { appealLabel, attendanceKindLabels, leaveTypeLabels } from '@/constants/attendance-labels'
-import { getAttendancePersonDetail, type AttendanceLedgerScope, type AttendancePersonDetail } from '@/services/api/attendance.api'
+import { getAttendancePersonDetail, type AttendanceLedgerImportDetailKey, type AttendanceLedgerScope, type AttendancePersonDetail } from '@/services/api/attendance.api'
 import { formatMinutes } from '@/utils/payroll'
 
 const props = defineProps<{
@@ -71,6 +71,43 @@ function countLabel(value: number | null | undefined) {
   return typeof value === 'number' && Number.isFinite(value) ? String(value) : '—'
 }
 
+/** 明细原文优先（「1+1+1+1」照原样显示），没有原文时才显示算出来的合计。 */
+function countText(counts: AttendancePersonDetail['counts'], key: AttendanceLedgerImportDetailKey) {
+  const raw = counts.importDetailTexts?.[key]
+  if (raw) return raw
+  if (key === 'importLeaveMinutes' || key.startsWith('importOvertime')) {
+    return minutesLabel(counts[key as keyof AttendancePersonDetail['counts']] as number | null)
+  }
+  return countLabel(counts[key as 'lateWithin10'] as number | null)
+}
+
+function minutesLabel(value: number | null | undefined) {
+  return typeof value === 'number' && Number.isFinite(value) ? formatMinutes(value) : '—'
+}
+
+/** 导入的加班按工作日 / 周六 / 周日分列展示；没导入过加班列时返回 null。 */
+function importedOvertimeParts(counts: AttendancePersonDetail['counts']) {
+  const parts = [
+    ['工作日', 'importOvertimeWeekdayMinutes', counts.importOvertimeWeekdayMinutes],
+    ['周六', 'importOvertimeSaturdayMinutes', counts.importOvertimeSaturdayMinutes],
+    ['周日', 'importOvertimeSundayMinutes', counts.importOvertimeSundayMinutes],
+  ].filter(([, , minutes]) => typeof minutes === 'number') as Array<[string, AttendanceLedgerImportDetailKey, number]>
+  return parts.length ? parts.map(([label, key, minutes]) => `${label} ${counts.importDetailTexts?.[key] ?? formatMinutes(minutes)}`).join(' · ') : null
+}
+
+/** 导入的请假与已批申请单对不上：只提示，不改口径（实到与旷工仍按申请单算）。 */
+function leaveConflict(detail: AttendancePersonDetail) {
+  const imported = detail.counts.importLeaveMinutes
+  return typeof imported === 'number' && imported !== detail.stats.leaveMinutes
+}
+
+/** 加班以导入为准；导入值与已批申请单不一致时把审批口径摆出来。 */
+function overtimeConflict(detail: AttendancePersonDetail) {
+  if (!importedOvertimeParts(detail.counts)) return false
+  const imported = detail.stats.importedOvertimeMinutes
+  return typeof imported === 'number' && imported !== (detail.stats.overtimeApprovedMinutes ?? 0)
+}
+
 function hours(minutes: number | null | undefined) {
   if (typeof minutes !== 'number' || !Number.isFinite(minutes)) return '—'
   return `${Math.round((minutes / 60) * 10) / 10}`
@@ -110,7 +147,7 @@ watch(() => [props.month, props.employeeId, props.scope], () => { if (open.value
     <DialogContent class="sm:max-w-3xl">
       <DialogHeader>
         <DialogTitle>{{ employeeName }} · {{ month }}<span v-if="detail?.employee.department" class="ml-2 text-sm font-normal text-muted-foreground">{{ detail.employee.department }}</span></DialogTitle>
-        <DialogDescription>当月申请与考勤记录；导入的迟到 / 早退 / 无打卡只到「次数」，没有具体日期。</DialogDescription>
+        <DialogDescription>当月申请与考勤记录；导入的迟到 / 早退 / 无打卡只到「次数」，没有具体日期；导入的请假与加班按分钟登记。</DialogDescription>
       </DialogHeader>
 
       <div v-if="loading" class="py-16 text-center text-sm text-muted-foreground">加载中…</div>
@@ -121,7 +158,7 @@ watch(() => [props.month, props.employeeId, props.scope], () => { if (open.value
           <div><div class="text-muted-foreground">应出勤</div><div class="mt-0.5 text-sm font-medium tabular-nums">{{ hours(detail.stats.expectedMinutes) }} 小时</div></div>
           <div><div class="text-muted-foreground">实际出勤</div><div class="mt-0.5 text-sm font-medium tabular-nums">{{ hours(detail.stats.actualMinutes) }} 小时</div></div>
           <div><div class="text-muted-foreground">请假</div><div class="mt-0.5 text-sm tabular-nums">{{ formatMinutes(detail.stats.leaveMinutes) }}</div></div>
-          <div><div class="text-muted-foreground">加班</div><div class="mt-0.5 text-sm tabular-nums">{{ formatMinutes(detail.stats.overtimeMinutes) }}</div></div>
+          <div><div class="text-muted-foreground">加班</div><div class="mt-0.5 text-sm tabular-nums">{{ formatMinutes(detail.stats.overtimeMinutes) }}</div><div v-if="importedOvertimeParts(detail.counts)" class="text-[11px] text-muted-foreground">按导入</div></div>
           <div><div class="text-muted-foreground">出差</div><div class="mt-0.5 text-sm tabular-nums">{{ detail.stats.fieldworkDays }} 天</div></div>
           <div><div class="text-muted-foreground">外勤</div><div class="mt-0.5 text-sm tabular-nums">{{ formatMinutes(detail.stats.outingMinutes) }}</div></div>
           <div><div class="text-muted-foreground">旷工</div><div class="mt-0.5 text-sm tabular-nums">{{ days(detail.stats.absenceMinutes) }} 天</div></div>
@@ -167,14 +204,18 @@ watch(() => [props.month, props.employeeId, props.scope], () => { if (open.value
           <div v-if="!detail.counts.importedAt" class="rounded-md border py-6 text-center text-xs text-muted-foreground">本月还没导入考勤记录</div>
           <div v-else class="space-y-2 rounded-md border px-3 py-2.5 text-xs">
             <div class="grid grid-cols-2 gap-x-4 gap-y-1 sm:grid-cols-4">
-              <div class="flex justify-between gap-2"><span class="text-muted-foreground">迟到（≤10 分钟）</span><span class="tabular-nums">{{ countLabel(detail.counts.lateWithin10) }}</span></div>
-              <div class="flex justify-between gap-2"><span class="text-muted-foreground">迟到（>10 分钟）</span><span class="tabular-nums">{{ countLabel(detail.counts.lateOver10) }}</span></div>
-              <div class="flex justify-between gap-2"><span class="text-muted-foreground">迟到合计</span><span class="tabular-nums">{{ countLabel(detail.counts.lateTotal) }}</span></div>
-              <div class="flex justify-between gap-2"><span class="text-muted-foreground">早退</span><span class="tabular-nums">{{ countLabel(detail.counts.earlyLeave) }}</span></div>
-              <div class="flex justify-between gap-2"><span class="text-muted-foreground">无打卡记录</span><span class="tabular-nums">{{ countLabel(detail.counts.noClockRecord) }}</span></div>
+              <div class="flex justify-between gap-2"><span class="text-muted-foreground">迟到（≤10 分钟）</span><span class="tabular-nums">{{ countText(detail.counts, 'lateWithin10') }}</span></div>
+              <div class="flex justify-between gap-2"><span class="text-muted-foreground">迟到（>10 分钟）</span><span class="tabular-nums">{{ countText(detail.counts, 'lateOver10') }}</span></div>
+              <div class="flex justify-between gap-2"><span class="text-muted-foreground">迟到合计</span><span class="tabular-nums">{{ countText(detail.counts, 'lateTotal') }}</span></div>
+              <div class="flex justify-between gap-2"><span class="text-muted-foreground">早退</span><span class="tabular-nums">{{ countText(detail.counts, 'earlyLeave') }}</span></div>
+              <div class="flex justify-between gap-2"><span class="text-muted-foreground">无打卡记录</span><span class="tabular-nums">{{ countText(detail.counts, 'noClockRecord') }}</span></div>
+              <div class="flex justify-between gap-2"><span class="text-muted-foreground">请假</span><span class="tabular-nums" :class="leaveConflict(detail) ? 'text-amber-700 dark:text-amber-400' : ''">{{ countText(detail.counts, 'importLeaveMinutes') }}</span></div>
+              <div v-if="importedOvertimeParts(detail.counts)" class="col-span-2 flex justify-between gap-2 sm:col-span-3"><span class="text-muted-foreground">加班（工作日 / 周六 / 周日）</span><span class="tabular-nums" :class="overtimeConflict(detail) ? 'text-amber-700 dark:text-amber-400' : ''">{{ importedOvertimeParts(detail.counts) }}</span></div>
               <div class="col-span-2 flex justify-between gap-2 sm:col-span-3"><span class="text-muted-foreground">导入时间</span><span class="tabular-nums">{{ stamp(detail.counts.importedAt) }}</span></div>
             </div>
             <p v-if="detail.counts.importNote" class="text-muted-foreground">备注：{{ detail.counts.importNote }}</p>
+            <p v-if="leaveConflict(detail)" class="text-amber-700 dark:text-amber-400">导入的请假 {{ minutesLabel(detail.counts.importLeaveMinutes) }} 与已批申请单 {{ minutesLabel(detail.stats.leaveMinutes) }} 不一致；实到与旷工仍按已批申请单计算。</p>
+            <p v-if="overtimeConflict(detail)" class="text-amber-700 dark:text-amber-400">加班以导入的 {{ minutesLabel(detail.stats.importedOvertimeMinutes) }} 为准；已批申请单为 {{ minutesLabel(detail.stats.overtimeApprovedMinutes) }}。</p>
             <p class="text-[11px] text-muted-foreground">导入表登记的是当月次数，没有具体到哪一天；已批准的考勤申述会先核减对应次数。</p>
           </div>
           <p v-if="detail.note" class="text-xs text-muted-foreground">台账说明：{{ detail.note }}</p>

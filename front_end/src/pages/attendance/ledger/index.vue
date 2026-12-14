@@ -228,6 +228,8 @@ const totalLeaveMinutes = computed(() => {
   if (totals.value.leaveMinutesByType) return sumRecordMinutes(totals.value.leaveMinutesByType)
   return rows.value.reduce((sum, row) => sum + sumRecordMinutes(row.leaveMinutesByType), 0)
 })
+/** 加班合计逐行取「导入优先」：不能直接用 totals 里的已批口径，否则与行内展示对不上。 */
+const totalOvertimeMinutes = computed(() => rows.value.reduce((sum, row) => sum + overtimeMinutesOf(row), 0))
 const confirmedActualMinutes = computed(() => {
   const confirmedRows = rows.value.filter(row => row.confirmationState === 'confirmed' && row.actualMinutes !== null)
   if (!confirmedRows.length) return null
@@ -268,6 +270,33 @@ function overtimeMethodLabel(row: AttendanceLedger['rows'][number]) {
   ].filter(([, minutes]) => Number(minutes) > 0)
     .map(([label, minutes]) => `${label} ${formatMinutes(Number(minutes))}`)
     .join(' · ')
+}
+
+/**
+ * 导入的加班合计（分钟）：三列都没导入过才是 null —— 那时沿用已批申请单。
+ * 只要导入过，加班就以导入值为准（用户 2026-12-09 要求）。
+ */
+function importedOvertimeMinutes(row: AttendanceLedger['rows'][number]) {
+  const parts = [row.importOvertimeWeekdayMinutes, row.importOvertimeSaturdayMinutes, row.importOvertimeSundayMinutes]
+    .map(value => (typeof value === 'number' ? value : null))
+  if (parts.every(value => value === null)) return null
+  return parts.reduce<number>((sum, value) => sum + (value ?? 0), 0)
+}
+
+/** 这一行加班展示哪个值：有导入用导入，否则用已批申请单。 */
+function overtimeMinutesOf(row: AttendanceLedger['rows'][number]) {
+  return importedOvertimeMinutes(row) ?? row.overtimeApprovedMinutes ?? 0
+}
+
+/** 导入的加班与已批申请单不一致：把审批口径标黄摆出来，由人判断。 */
+function overtimeConflict(row: AttendanceLedger['rows'][number]) {
+  const imported = importedOvertimeMinutes(row)
+  return imported !== null && imported !== (row.overtimeApprovedMinutes ?? 0)
+}
+
+/** 导入的请假与已批申请单不一致：只提示，实到与旷工仍按申请单算。 */
+function leaveConflict(row: AttendanceLedger['rows'][number]) {
+  return typeof row.importLeaveMinutes === 'number' && row.importLeaveMinutes !== sumRecordMinutes(row.leaveMinutesByType)
 }
 
 /**
@@ -546,7 +575,7 @@ onMounted(() => { if (activeView.value === 'detail') void loadLedger() })
       <section class="grid grid-cols-2 gap-x-5 gap-y-3 border-y py-3 sm:grid-cols-3" :class="confirmationEnabled ? 'lg:grid-cols-7' : 'lg:grid-cols-5'">
         <div><div class="text-xs text-muted-foreground">应出勤</div><div class="mt-1 text-sm font-medium tabular-nums">{{ formatMinutes(totalMinutes('expectedMinutes')) }}</div></div>
         <div><div class="text-xs text-muted-foreground">请假</div><div class="mt-1 text-sm tabular-nums" :class="metricClass('leave', totalLeaveMinutes)">{{ formatMinutes(totalLeaveMinutes) }}</div></div>
-        <div><div class="text-xs text-muted-foreground">已批加班时长</div><div class="mt-1 text-sm tabular-nums" :class="metricClass('overtime', totalMinutes('overtimeApprovedMinutes'))">{{ formatMinutes(totalMinutes('overtimeApprovedMinutes')) }}</div></div>
+        <div><div class="text-xs text-muted-foreground">加班时长</div><div class="mt-1 text-sm tabular-nums" :class="metricClass('overtime', totalOvertimeMinutes)">{{ formatMinutes(totalOvertimeMinutes) }}</div></div>
         <div><div class="text-xs text-muted-foreground">已批出差时长</div><div class="mt-1 text-sm tabular-nums" :class="metricClass('fieldwork', totalMinutes('fieldworkApprovedMinutes'))">{{ formatMinutes(totalMinutes('fieldworkApprovedMinutes')) }}</div></div>
         <div><div class="text-xs text-muted-foreground">已批外勤时长</div><div class="mt-1 text-sm tabular-nums" :class="metricClass('outing', totalMinutes('outingApprovedMinutes'))">{{ formatMinutes(totalMinutes('outingApprovedMinutes')) }}</div></div>
         <template v-if="confirmationEnabled">
@@ -581,9 +610,10 @@ onMounted(() => { if (activeView.value === 'detail') void loadLedger() })
                 <div v-if="row.department" class="text-xs text-muted-foreground">{{ row.department }}</div>
               </TableCell>
               <TableCell class="text-right tabular-nums">{{ formatMinutes(row.expectedMinutes) }}</TableCell>
-              <TableCell class="whitespace-normal text-xs text-muted-foreground"><span v-if="row.requiresLeaveReconciliation" class="mb-1 block text-amber-700 dark:text-amber-400">请假分配待核对</span><span :class="metricClass('leave', sumRecordMinutes(row.leaveMinutesByType))">{{ leaveBreakdown(row.leaveMinutesByType) }}</span><div v-if="pendingLeaveLabel(row)" class="tabular-nums">{{ pendingLeaveLabel(row) }}</div></TableCell>
+              <TableCell class="whitespace-normal text-xs text-muted-foreground"><span v-if="row.requiresLeaveReconciliation" class="mb-1 block text-amber-700 dark:text-amber-400">请假分配待核对</span><span :class="metricClass('leave', sumRecordMinutes(row.leaveMinutesByType))">{{ leaveBreakdown(row.leaveMinutesByType) }}</span><div v-if="typeof row.importLeaveMinutes === 'number'" class="tabular-nums" :class="leaveConflict(row) ? 'text-amber-700 dark:text-amber-400' : ''">导入 {{ formatMinutes(row.importLeaveMinutes) }}</div><div v-if="pendingLeaveLabel(row)" class="tabular-nums">{{ pendingLeaveLabel(row) }}</div></TableCell>
               <TableCell class="whitespace-normal text-xs tabular-nums">
-                <div :class="metricClass('overtime', row.overtimeApprovedMinutes)">已批 {{ formatMinutes(row.overtimeApprovedMinutes) }}</div>
+                <div :class="metricClass('overtime', overtimeMinutesOf(row))">{{ importedOvertimeMinutes(row) === null ? '已批' : '导入' }} {{ formatMinutes(overtimeMinutesOf(row)) }}</div>
+                <div v-if="importedOvertimeMinutes(row) !== null" :class="overtimeConflict(row) ? 'text-amber-700 dark:text-amber-400' : 'text-muted-foreground'">已批 {{ formatMinutes(row.overtimeApprovedMinutes) }}</div>
                 <div v-if="overtimeMethodLabel(row)" class="text-muted-foreground">{{ overtimeMethodLabel(row) }}</div>
                 <div v-if="row.pendingOvertimeMinutes" class="text-muted-foreground">待审批 {{ formatMinutes(row.pendingOvertimeMinutes) }}</div>
               </TableCell>
@@ -728,8 +758,8 @@ onMounted(() => { if (activeView.value === 'detail') void loadLedger() })
                 <div v-if="!isRowEditing(row) && !row.actualMinutesIsManual && row.suggestedActualMinutes !== null && row.suggestedActualMinutes !== undefined" class="mt-0.5 text-[11px] text-muted-foreground" :title="row.suggestedActualNote">本月 {{ formatActual(row.suggestedActualMinutes) }}</div>
                 <div v-else-if="!isRowEditing(row) && !row.actualMinutesIsManual && row.suggestedActualNote" class="mt-0.5 text-[11px] text-muted-foreground" :title="row.suggestedActualNote">本月</div>
               </div>
-              <div><div class="text-xs text-muted-foreground">请假</div><div class="mt-0.5 text-sm tabular-nums" :class="metricClass('leave', sumRecordMinutes(row.leaveMinutesByType))">{{ formatMinutes(sumRecordMinutes(row.leaveMinutesByType)) }}</div></div>
-              <div><div class="text-xs text-muted-foreground">已批加班</div><div class="mt-0.5 text-sm tabular-nums" :class="metricClass('overtime', row.overtimeApprovedMinutes)">{{ formatMinutes(row.overtimeApprovedMinutes) }}</div></div>
+              <div><div class="text-xs text-muted-foreground">请假</div><div class="mt-0.5 text-sm tabular-nums" :class="metricClass('leave', sumRecordMinutes(row.leaveMinutesByType))">{{ formatMinutes(sumRecordMinutes(row.leaveMinutesByType)) }}</div><div v-if="typeof row.importLeaveMinutes === 'number'" class="text-[11px] tabular-nums" :class="leaveConflict(row) ? 'text-amber-700 dark:text-amber-400' : 'text-muted-foreground'">导入 {{ formatMinutes(row.importLeaveMinutes) }}</div></div>
+              <div><div class="text-xs text-muted-foreground">加班</div><div class="mt-0.5 text-sm tabular-nums" :class="metricClass('overtime', overtimeMinutesOf(row))">{{ formatMinutes(overtimeMinutesOf(row)) }}</div><div v-if="importedOvertimeMinutes(row) !== null" class="text-[11px] tabular-nums" :class="overtimeConflict(row) ? 'text-amber-700 dark:text-amber-400' : 'text-muted-foreground'">已批 {{ formatMinutes(row.overtimeApprovedMinutes) }}</div></div>
               <div><div class="text-xs text-muted-foreground">已批出差</div><div class="mt-0.5 text-sm tabular-nums" :class="metricClass('fieldwork', row.fieldworkApprovedMinutes)">{{ formatMinutes(row.fieldworkApprovedMinutes) }}</div></div>
               <div><div class="text-xs text-muted-foreground">已批外勤</div><div class="mt-0.5 text-sm tabular-nums" :class="metricClass('outing', row.outingApprovedMinutes)">{{ formatMinutes(row.outingApprovedMinutes) }}</div></div>
             </div>

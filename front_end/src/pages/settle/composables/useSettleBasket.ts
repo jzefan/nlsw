@@ -16,12 +16,25 @@ export interface SettleBasketOptions<T extends SettleBasketItem> {
   isSameItem: (item1: T, item2: T) => boolean
   /** 获取item价格的函数 */
   getPrice?: (item: T) => number
+  /**
+   * 单条金额。**默认「单价 × 重量」**；有打包价等特例（金额不随重量走）时必须由调用方给准确算法，
+   * 否则篮内合计会和列表「已选」对不上。
+   */
+  getAmount?: (item: T) => number
   /** 从所有items中刷新basket items的函数 */
   allItems?: () => T[]
 }
 
 export function useSettleBasket<T extends SettleBasketItem>(options: SettleBasketOptions<T>) {
-  const { basketType, isSameItem, getPrice, allItems } = options
+  const { basketType, isSameItem, getPrice, getAmount, allItems } = options
+
+  /** 一条记录的金额：给了 getAmount 就用它（打包价等特例），否则沿用「单价 × 重量」。 */
+  function amountOf(item: T) {
+    if (getAmount) return getAmount(item) || 0
+    if (!getPrice) return 0
+    const price = getPrice(item)
+    return price > 0 ? price * (item.send_weight || 0) : 0
+  }
 
   // 结算篮状态
   const basketItems = ref<T[]>([]) as Ref<T[]>
@@ -59,12 +72,7 @@ export function useSettleBasket<T extends SettleBasketItem>(options: SettleBaske
     basketItems.value.forEach((item) => {
       totalNum += item.send_num || 0
       totalWeight += item.send_weight || 0
-      if (getPrice) {
-        const price = getPrice(item)
-        if (price > 0) {
-          totalAmount += price * item.send_weight
-        }
-      }
+      totalAmount += amountOf(item)
     })
 
     return {
@@ -84,12 +92,7 @@ export function useSettleBasket<T extends SettleBasketItem>(options: SettleBaske
     publicItems.value.forEach((item) => {
       totalNum += item.send_num || 0
       totalWeight += item.send_weight || 0
-      if (getPrice) {
-        const price = getPrice(item)
-        if (price > 0) {
-          totalAmount += price * item.send_weight
-        }
-      }
+      totalAmount += amountOf(item)
     })
 
     return {

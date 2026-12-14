@@ -374,6 +374,8 @@ function blankPayrollAttendance() {
  * 与「考勤统计」同源（已批申请单 + 月台账），时长走同一个 `aggregateApprovedRequests`，
  * 但**不因工作日历未确认而失败**：日历算不出来时只跳过「旷工」推导，其余时长照常统计。
  *
+ * 加班按人「导入优先」：台账里导入过加班列（哪怕三列都是 0）就以导入合计为准，否则用已批申请单时长。
+ *
  * 旷工没有独立登记（台账只登记迟到/早退/无打卡的次数），只能按台账缺口推导：
  *   旷工 = 应出勤 − 实到 − 请假 − 迟到/早退/无打卡扣减（下限 0）
  * 只对**已确认实到**的行计算，其余（待确认 / 无依据 / 日历未确认）用 absenceSkippedCount
@@ -446,7 +448,6 @@ async function getPayrollAttendanceSummary(tenantId, months, employeeId = null) 
       const stats = aggregateApprovedRequests(relevant, month);
       for (const aggregate of stats.values()) {
         bucket.leaveMinutes += Object.values(aggregate.leaveMinutesByType).reduce((sum, minutes) => sum + violationCount(minutes), 0);
-        bucket.overtimeMinutes += aggregate.overtimeApprovedMinutes;
         bucket.fieldworkMinutes += aggregate.fieldworkApprovedMinutes;
         if (aggregate.requiresLeaveReconciliation) bucket.leaveUnreconciled = true;
       }
@@ -456,6 +457,13 @@ async function getPayrollAttendanceSummary(tenantId, months, employeeId = null) 
       }
 
       const ledgerRows = scopedRows.filter(row => !excluded.has(String(row.employeeId)));
+      // 加班按人「导入优先」（用户 2026-12-09 要求）：台账里导入过加班列（哪怕三列都是 0）就用导入合计，
+      // 否则退回已批申请单时长。申请单与台账行取并集 —— 只导入、没提过加班申请的人也要计入。
+      const rowByEmployee = new Map(ledgerRows.map(row => [String(row.employeeId), row]));
+      for (const employeeId of new Set([...stats.keys(), ...rowByEmployee.keys()])) {
+        const imported = importedOvertimeMinutes(rowByEmployee.get(employeeId));
+        bucket.overtimeMinutes += imported === null ? (stats.get(employeeId)?.overtimeApprovedMinutes || 0) : imported;
+      }
       // 已结账月份用快照里冻结的应出勤；未结账月份按当前日历重算（工作日历一改就能反映）
       let openExpected = null;
       if (!closedRows && ledgerRows.length) {
@@ -733,6 +741,30 @@ const IMPORT_FIELD_LABELS = {
 const IMPORT_MAX_COUNT = 9999;
 
 /**
+ * 导入表里的时长字段：单位都是**分钟**（前端把「天 / 时 / 小时」折算好再传）。
+ * 请假只登记在导入信息里供核对，不改实到与旷工口径；加班只要导入过就以导入值为准。
+ */
+const IMPORT_MINUTE_FIELDS = ['importLeaveMinutes', 'importOvertimeWeekdayMinutes', 'importOvertimeSaturdayMinutes', 'importOvertimeSundayMinutes'];
+const IMPORT_MINUTE_LABELS = {
+  importLeaveMinutes: '请假',
+  importOvertimeWeekdayMinutes: '工作日加班',
+  importOvertimeSaturdayMinutes: '周六加班',
+  importOvertimeSundayMinutes: '周日加班',
+};
+/** 一个月最多 31 天 × 24 小时；超过就是文件填错了。 */
+const IMPORT_MAX_MINUTES = 31 * 24 * 60;
+/** 加班三列：任一列有导入值，统计里的「加班」就用导入值；三列都是 null 才沿用已批申请单。 */
+const IMPORT_OVERTIME_FIELDS = ['importOvertimeWeekdayMinutes', 'importOvertimeSaturdayMinutes', 'importOvertimeSundayMinutes'];
+
+/**
+ * 明细原文（如「1+1+1+1」「2天2时」）能挂在哪些字段上。
+ * 只做核对与展示，不参与计算：数字口径仍是「合计列优先，合计列没识别到时用明细临时求和」。
+ * 上限按单行文本给，正常一张考勤表的明细不会超过 200 字。
+ */
+const IMPORT_DETAIL_FIELDS = [...IMPORT_COUNT_FIELDS, ...IMPORT_MINUTE_FIELDS];
+const IMPORT_DETAIL_MAX_LENGTH = 200;
+
+/**
  * 把一行导入内容归一化成要写入的字段。
  * 返回 { ok: true, patch } 或 { ok: false, error } —— 单行出错只作废这一行，不影响其他行。
  * patch 一定带上全部次数字段：没提供的清成 null（未知），绝不沿用上一次导入的值。
@@ -752,6 +784,17 @@ function normalizeImportEntry(input) {
     patch[key] = value;
     provided++;
   }
+  for (const key of IMPORT_MINUTE_FIELDS) {
+    const raw = input[key];
+    // 语义与次数一致：文件里没这一列 → 清空；0 是有意义的值（文件里写明「这个月没有」）
+    if (raw === undefined || raw === null || raw === '') { patch[key] = null; continue; }
+    const value = Number(raw);
+    if (!Number.isInteger(value) || value < 0 || value > IMPORT_MAX_MINUTES) {
+      return { ok: false, error: `${IMPORT_MINUTE_LABELS[key]} 必须是 0 至 ${IMPORT_MAX_MINUTES} 之间的整数（分钟）` };
+    }
+    patch[key] = value;
+    provided++;
+  }
   if (input.importNote !== undefined && input.importNote !== null && typeof input.importNote !== 'string') {
     return { ok: false, error: '备注格式无效' };
   }
@@ -759,6 +802,22 @@ function normalizeImportEntry(input) {
   const importNote = String(input.importNote ?? '').trim();
   if (importNote.length > 2000) return { ok: false, error: '备注不能超过 2000 字' };
   patch.importNote = importNote;
+  // 明细原文：可选的 { 字段名: '1+1+1+1' }，只作核对用。整月快照语义 —— 不传就是没有，一并清空。
+  if (input.importDetailTexts !== undefined && input.importDetailTexts !== null) {
+    if (typeof input.importDetailTexts !== 'object' || Array.isArray(input.importDetailTexts)) {
+      return { ok: false, error: '明细原文格式无效' };
+    }
+    const texts = {};
+    for (const key of IMPORT_DETAIL_FIELDS) {
+      const text = String(input.importDetailTexts[key] ?? '').trim();
+      if (!text) continue;
+      if (text.length > IMPORT_DETAIL_MAX_LENGTH) return { ok: false, error: '明细原文过长（最多 200 字）' };
+      texts[key] = text;
+    }
+    patch.importDetailTexts = Object.keys(texts).length ? texts : null;
+  } else {
+    patch.importDetailTexts = null;
+  }
   if (!provided && !importNote) return { ok: false, error: '这一行没有可导入的内容' };
   return { ok: true, patch };
 }
@@ -834,9 +893,13 @@ exports.importLedgerRecords = async (req, res) => {
         const id = String(row.employeeId);
         if (importedIds.has(id) || keptIds.has(id)) continue;
         const hadImport = Boolean(row.importedAt) || Boolean(row.importNote)
-          || IMPORT_COUNT_FIELDS.some(key => Number.isInteger(row[key]));
+          || IMPORT_COUNT_FIELDS.some(key => Number.isInteger(row[key]))
+          || IMPORT_MINUTE_FIELDS.some(key => Number.isInteger(row[key]))
+          || Boolean(row.importDetailTexts);
         if (!hadImport) continue;
         for (const key of IMPORT_COUNT_FIELDS) row[key] = null;
+        for (const key of IMPORT_MINUTE_FIELDS) row[key] = null;
+        row.importDetailTexts = null;
         row.importNote = '';
         row.importedAt = null;
         row.version = (row.version || 0) + 1;
@@ -1058,11 +1121,31 @@ function importedCount(row, field) {
 }
 
 /**
+ * 导入的时长（分钟）：null 表示这份文件里没有这一列（没导入过）。
+ */
+function importedMinutes(row, field) {
+  const value = Number(row?.[field]);
+  return Number.isInteger(value) && value >= 0 ? value : null;
+}
+
+/**
+ * 导入的加班合计（分钟）。三列都没导入过才返回 null —— 那时沿用已批申请单的加班时长；
+ * 只要导入过（哪怕三列都是 0），就以导入值为准（用户 2026-12-09 要求）。
+ */
+function importedOvertimeMinutes(row) {
+  const parts = IMPORT_OVERTIME_FIELDS.map(field => importedMinutes(row, field));
+  if (parts.every(part => part === null)) return null;
+  return parts.reduce((sum, part) => sum + (part ?? 0), 0);
+}
+
+/**
  * 单月单人统计：台账行 + 当月已批的出差 / 外勤申请单。
  * 口径：
  *  - 工作比率 = 实到 ÷ 应出勤
  *  - 旷工 = 规则建议值 − 实到（建议值已经扣过请假与迟到/早退/无打卡）
  *  - 迟到 / 早退 = 导入次数 − 已批申述核减
+ *  - 加班 = 导入过就以导入值为准，否则用已批申请单时长（两者都返回，冲突时界面标黄）
+ *  - 请假 = 已批申请单时长（导入的请假只作核对，不改实到与旷工口径）
  * null 一律表示「未知」（还没导入 / 还没确认），不要渲染成 0。
  */
 function buildPersonMonthStats({ row, fieldworkDays, outingMinutes }) {
@@ -1081,6 +1164,8 @@ function buildPersonMonthStats({ row, fieldworkDays, outingMinutes }) {
   const lateCount = lateRaw === null ? null : Math.max(0, lateRaw - lateOffset);
   const earlyLeaveCount = earlyRaw === null ? null : Math.max(0, earlyRaw - (Number(appeal.earlyLeave) || 0));
   const leaveMinutes = leaveMinutesOf(row);
+  const overtimeApprovedMinutes = Number(row.overtimeApprovedMinutes) || 0;
+  const importedOvertime = importedOvertimeMinutes(row);
   // 全勤：整月无请假、实际出勤不少于应出勤（这一条同时排除了旷工），且没有迟到/早退。
   // 按当前值判断：还没确认的月份用系统建议值，等导入/确认后自然跟着校正。
   const fullAttendance = expectedMinutes !== null && expectedMinutes > 0 && actualMinutes !== null && actualMinutes >= expectedMinutes &&
@@ -1091,10 +1176,16 @@ function buildPersonMonthStats({ row, fieldworkDays, outingMinutes }) {
     lateCount,
     earlyLeaveCount,
     absenceMinutes,
-    overtimeMinutes: Number(row.overtimeApprovedMinutes) || 0,
+    overtimeMinutes: importedOvertime === null ? overtimeApprovedMinutes : importedOvertime,
+    /** 已批申请单口径的加班：与 importedOvertimeMinutes 不一致时界面要标黄。 */
+    overtimeApprovedMinutes,
+    /** 导入口径的加班合计；null = 没导入过加班列。 */
+    importedOvertimeMinutes: importedOvertime,
     fieldworkDays: Number(fieldworkDays) || 0,
     outingMinutes: Number(outingMinutes) || 0,
     leaveMinutes,
+    /** 导入表里的请假；null = 没导入过请假列。与 leaveMinutes 不一致时界面要标黄。 */
+    importedLeaveMinutes: importedMinutes(row, 'importLeaveMinutes'),
     workRatio: actualMinutes !== null && expectedMinutes > 0 ? Math.round((actualMinutes / expectedMinutes) * 1000) / 10 : null,
     fullAttendance,
   };
@@ -1303,7 +1394,14 @@ exports.getPersonDetail = async (req, res) => {
         lateTotal: Number.isInteger(row.lateTotal) ? row.lateTotal : null,
         earlyLeave: Number.isInteger(row.earlyLeave) ? row.earlyLeave : null,
         noClockRecord: Number.isInteger(row.noClockRecord) ? row.noClockRecord : null,
+        // 导入的请假 / 加班（分钟）：null 表示这份文件没有这一列
+        importLeaveMinutes: importedMinutes(row, 'importLeaveMinutes'),
+        importOvertimeWeekdayMinutes: importedMinutes(row, 'importOvertimeWeekdayMinutes'),
+        importOvertimeSaturdayMinutes: importedMinutes(row, 'importOvertimeSaturdayMinutes'),
+        importOvertimeSundayMinutes: importedMinutes(row, 'importOvertimeSundayMinutes'),
         importNote: row.importNote || '',
+        /** 明细列原文（「1+1+1+1」这类），只做核对展示 */
+        importDetailTexts: row.importDetailTexts || null,
         importedAt: row.importedAt || null
       },
       requests: requests.map(item => ({
@@ -1426,7 +1524,12 @@ exports.getAttendanceLog = async (req, res) => {
           lateOver10: Number.isInteger(row.lateOver10) ? row.lateOver10 : null,
           lateTotal: Number.isInteger(row.lateTotal) ? row.lateTotal : null,
           earlyLeave: Number.isInteger(row.earlyLeave) ? row.earlyLeave : null,
-          noClockRecord: Number.isInteger(row.noClockRecord) ? row.noClockRecord : null
+          noClockRecord: Number.isInteger(row.noClockRecord) ? row.noClockRecord : null,
+          importLeaveMinutes: importedMinutes(row, 'importLeaveMinutes'),
+          importOvertimeWeekdayMinutes: importedMinutes(row, 'importOvertimeWeekdayMinutes'),
+          importOvertimeSaturdayMinutes: importedMinutes(row, 'importOvertimeSaturdayMinutes'),
+          importOvertimeSundayMinutes: importedMinutes(row, 'importOvertimeSundayMinutes'),
+          importDetailTexts: row.importDetailTexts || null
         },
         importNote: row.importNote || ''
       });
@@ -1478,7 +1581,7 @@ exports.releaseStaleMonthLock = async (req, res) => {
   }
 };
 
-exports._test = { parseMonth, sumRows, sumMonthlyStatistics, getScopedUsers, expectedMinutesFor, buildRows, monthLockRecoveryState, aggregateApprovedRequests, attachActualSuggestions, normalizeImportEntry, buildPersonMonthStats, summarizePersonMonths, fieldworkDaysInMonth };
+exports._test = { parseMonth, sumRows, sumMonthlyStatistics, getScopedUsers, expectedMinutesFor, buildRows, monthLockRecoveryState, aggregateApprovedRequests, attachActualSuggestions, normalizeImportEntry, buildPersonMonthStats, summarizePersonMonths, fieldworkDaysInMonth, importedOvertimeMinutes };
 exports._coordination = { acquireMonthMutationLock, releaseMonthMutationLock, activeMutationTokens };
 exports.getMonthlyAttendanceSummary = getMonthlyAttendanceSummary;
 exports.getPayrollAttendanceSummary = getPayrollAttendanceSummary;

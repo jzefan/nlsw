@@ -132,6 +132,24 @@ const printDialog = ref()
 const receiptImageDialog = ref()
 const uploadReceiptDialog = ref()
 
+/**
+ * 一条记录的单价（元/吨，或「发运吨数为 0 的打包价」时的总价）。
+ * **主行**（船运/整车）价在 `vessel_price`；**子项**（车装运到船，isSubItem）价在 `price`（源于 veh_price），
+ * 子项根本没有 `vessel_price` 字段 —— 只读一个字段就会让车装运到船的记录显示 0。
+ * 结算篮卡片、篮内合计、结算前校验一律走这里，别再各自手写 `item.vessel_price`。
+ */
+function settleRecordPrice(row: any) {
+  const value = row?.isSubItem ? row.price : row.vessel_price
+  return typeof value === 'number' ? value : 0
+}
+
+/** 一条记录的金额：负价（不需结算）不计；「发运吨数为 0 的打包价」由 priceAmount 接管。 */
+function settleRecordAmount(row: any) {
+  const price = settleRecordPrice(row)
+  if (price < 0) return 0
+  return priceAmount(price, row?.send_weight || 0, priceModeFromDb(row?.price_mode))
+}
+
 // 结算篮功能
 const {
   basketItems,
@@ -161,7 +179,8 @@ const {
       item1.inner_waybill_no === item2.inner_waybill_no
     )
   },
-  getPrice: (item: any) => item.vessel_price || 0,
+  getPrice: (item: any) => settleRecordPrice(item),
+  getAmount: (item: any) => settleRecordAmount(item),
   allItems: () => tableData.value,
 })
 
@@ -2068,7 +2087,8 @@ function calcSelectedSummary() {
 // 结算篮价格文本：常规显示「单价/总价」；
 // 无重量打包价存的是总价、没有单价，只显示总价。
 function basketPriceText(item: any) {
-  const price = item.vessel_price || 0
+  // 子项（车装运到船）的价在 price 上，不能只读 vessel_price，否则卡片显示「0/0」
+  const price = settleRecordPrice(item)
   const weight = item.send_weight || 0
   const mode = priceModeFromDb(item.price_mode)
   if (isLumpSumPrice(price, weight, mode)) {
@@ -2244,9 +2264,10 @@ async function handleSettleFromBasket(items: any[]) {
   const innerNos = items.filter((item) => item.isSubItem).map((item) => item.inner_waybill_no)
   if (!checkReceiptForSettle(mainItems, innerNos)) return
 
-  // 检查价格输入情况
-  const itemsWithoutPrice = items.filter((item) => item.vessel_price === 0)
-  const itemsNotRequireSettle = items.filter((item) => item.vessel_price < 0)
+  // 检查价格输入情况：子项（车装运到船）的价在 price 上，必须走统一取价，否则 undefined === 0 永远为假，
+  // 没录价的子项会被直接放过去结算。
+  const itemsWithoutPrice = items.filter((item) => settleRecordPrice(item) === 0)
+  const itemsNotRequireSettle = items.filter((item) => settleRecordPrice(item) < 0)
 
   // 如果有标记为不需要结算的
   if (itemsNotRequireSettle.length > 0) {
@@ -4883,8 +4904,8 @@ async function restoreFocusAfterUpload() {
             <div class="flex items-center gap-3 text-xs text-muted-foreground">
               <span>{{ item.ship_from }} → {{ item.ship_to }}</span>
               <span>{{ formatNumber(item.send_weight) }}吨</span>
-              <span v-if="item.vessel_price" class="text-blue-600"
-                >¥{{ formatNumber(priceAmount(item.vessel_price || 0, item.send_weight, priceModeFromDb(item.price_mode))) }}</span
+              <span v-if="settleRecordPrice(item)" class="text-blue-600"
+                >¥{{ formatNumber(settleRecordAmount(item)) }}</span
               >
             </div>
           </div>

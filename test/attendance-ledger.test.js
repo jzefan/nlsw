@@ -289,6 +289,143 @@ test('import replaces the month snapshot: columns missing from the file are clea
   assert.equal(ledger.saved, 1);
 });
 
+test('import stores leave and overtime minutes and overtime overrides approved requests', async t => {
+  const tenantId = id(), employee = user(tenantId);
+  const ledger = ledgerDoc({ tenantId, rows: [] });
+  mockLedgerStorage(t, ledger);
+  t.mock.method(User, 'findOne', condition => findOne(String(condition._id) === String(employee._id) ? employee : null));
+  const res = response();
+  await ledgerApi.importLedgerRecords(importRequest(tenantId, { role: 'owner' }, {
+    month: '2026-09',
+    rows: [{
+      employeeId: String(employee._id),
+      lateTotal: 4, noClockRecord: 10,
+      importLeaveMinutes: 240,
+      importOvertimeWeekdayMinutes: 300, importOvertimeSaturdayMinutes: 120, importOvertimeSundayMinutes: 60,
+      importDetailTexts: { lateOver10: '1+1+1+1', importLeaveMinutes: '0.5天，年假抵扣', importOvertimeWeekdayMinutes: '1+2+1+2' },
+      importNote: '湛江出差2天（4次未打卡）',
+    }],
+  }), res);
+  assert.equal(res.statusCode, 200);
+  const row = ledger.rows[0];
+  assert.equal(row.importLeaveMinutes, 240);
+  assert.equal(row.importOvertimeWeekdayMinutes, 300);
+  assert.equal(row.importOvertimeSaturdayMinutes, 120);
+  assert.equal(row.importOvertimeSundayMinutes, 60);
+  // 明细原文照原样落库：台账上要能对上那张 Excel，不是只剩算出来的总和
+  assert.deepEqual(row.importDetailTexts, {
+    lateOver10: '1+1+1+1',
+    importLeaveMinutes: '0.5天，年假抵扣',
+    importOvertimeWeekdayMinutes: '1+2+1+2',
+  });
+
+  const stats = ledgerApi._test.buildPersonMonthStats({
+    row: { ...row, overtimeApprovedMinutes: 90, leaveMinutesByType: { personal: 480 } },
+    fieldworkDays: 0,
+    outingMinutes: 0,
+  });
+  // 加班以导入为准（三列合计），已批口径另返回，供界面标黄
+  assert.equal(stats.overtimeMinutes, 480);
+  assert.equal(stats.overtimeApprovedMinutes, 90);
+  assert.equal(stats.importedOvertimeMinutes, 480);
+  // 请假口径不变：实到与旷工仍按已批申请单，导入值只作核对
+  assert.equal(stats.leaveMinutes, 480);
+  assert.equal(stats.importedLeaveMinutes, 240);
+});
+
+test('import falls back to approved overtime when the file has no overtime columns', () => {
+  const stats = ledgerApi._test.buildPersonMonthStats({
+    row: { expectedMinutes: 9600, overtimeApprovedMinutes: 90, lateTotal: 1 },
+    fieldworkDays: 0,
+    outingMinutes: 0,
+  });
+  assert.equal(stats.overtimeMinutes, 90);
+  assert.equal(stats.importedOvertimeMinutes, null);
+  assert.equal(stats.importedLeaveMinutes, null);
+  // 只导入了一列加班也算导入过：另一列按 0 计，不能退回已批口径
+  const partial = ledgerApi._test.buildPersonMonthStats({
+    row: { expectedMinutes: 9600, overtimeApprovedMinutes: 90, importOvertimeWeekdayMinutes: 0 },
+    fieldworkDays: 0,
+    outingMinutes: 0,
+  });
+  assert.equal(partial.overtimeMinutes, 0);
+  assert.equal(partial.importedOvertimeMinutes, 0);
+});
+
+test('import clears leave and overtime minutes when the file has no such columns', async t => {
+  const tenantId = id(), employee = user(tenantId);
+  const ledger = ledgerDoc({ tenantId, rows: [{
+    employeeId: employee._id, name: '员工', expectedMinutes: 0, actualMinutes: null,
+    confirmationState: 'pending', note: '', lateTotal: 2,
+    importLeaveMinutes: 240, importOvertimeWeekdayMinutes: 300, importOvertimeSaturdayMinutes: 120, importOvertimeSundayMinutes: 60,
+    importDetailTexts: { lateOver10: '1+1+1+1', importLeaveMinutes: '0.5天' },
+    importNote: '旧备注', importedAt: new Date('2026-09-10T00:00:00Z'), version: 1,
+  }] });
+  mockLedgerStorage(t, ledger);
+  t.mock.method(User, 'findOne', condition => findOne(String(condition._id) === String(employee._id) ? employee : null));
+  const res = response();
+  await ledgerApi.importLedgerRecords(importRequest(tenantId, { role: 'owner' }, {
+    month: '2026-09',
+    rows: [{ employeeId: String(employee._id), lateTotal: 2 }], // 旧模板：没有请假 / 加班列
+  }), res);
+  assert.equal(res.statusCode, 200);
+  const row = ledger.rows[0];
+  assert.equal(row.importLeaveMinutes, null, '文件里没有的时长列要清空');
+  assert.equal(row.importOvertimeWeekdayMinutes, null);
+  assert.equal(row.importOvertimeSaturdayMinutes, null);
+  assert.equal(row.importOvertimeSundayMinutes, null);
+  assert.equal(row.importDetailTexts, null, '旧模板没有明细原文，上一次的原文一并清掉');
+});
+
+test('import rejects malformed leave and overtime minutes', () => {
+  const negative = ledgerApi._test.normalizeImportEntry({ importLeaveMinutes: -1 });
+  assert.equal(negative.ok, false);
+  assert.match(negative.error, /请假.*整数/);
+  const fractional = ledgerApi._test.normalizeImportEntry({ importOvertimeWeekdayMinutes: 1.5 });
+  assert.equal(fractional.ok, false);
+  assert.match(fractional.error, /工作日加班.*整数/);
+  const tooLarge = ledgerApi._test.normalizeImportEntry({ importOvertimeSundayMinutes: 31 * 24 * 60 + 1 });
+  assert.equal(tooLarge.ok, false);
+  const valid = ledgerApi._test.normalizeImportEntry({ importOvertimeSaturdayMinutes: 0 });
+  assert.equal(valid.ok, true);
+  assert.equal(valid.patch.importOvertimeSaturdayMinutes, 0, '0 是有意义的值，不能被当成没填');
+  assert.equal(valid.patch.importLeaveMinutes, null, '没提供的列清空');
+});
+
+test('import keeps detail expressions as raw text instead of only the summed number', () => {
+  // 明细原文「1+1+1+1」原样存下来；数字口径照旧（合计列优先），两者互不影响
+  const withDetails = ledgerApi._test.normalizeImportEntry({
+    lateOver10: 4,
+    lateTotal: 4,
+    importOvertimeWeekdayMinutes: 300,
+    importDetailTexts: { lateOver10: '1+1+1+1', importOvertimeWeekdayMinutes: '1+2+1+2', lateTotal: '  ' },
+  });
+  assert.equal(withDetails.ok, true);
+  assert.equal(withDetails.patch.lateOver10, 4, '参与计算的口径仍是数字');
+  assert.deepEqual(withDetails.patch.importDetailTexts, {
+    lateOver10: '1+1+1+1',
+    importOvertimeWeekdayMinutes: '1+2+1+2',
+  }, '空白明细不占位');
+
+  // 整月快照语义：这次没传原文就清空，不保留上一次的
+  const withoutDetails = ledgerApi._test.normalizeImportEntry({ lateOver10: 1, importDetailTexts: {} });
+  assert.equal(withoutDetails.ok, true);
+  assert.equal(withoutDetails.patch.importDetailTexts, null);
+  const absent = ledgerApi._test.normalizeImportEntry({ lateOver10: 1 });
+  assert.equal(absent.patch.importDetailTexts, null);
+
+  // 认不出的键不落库，避免把备注之类的文本塞进明细
+  const unknownKey = ledgerApi._test.normalizeImportEntry({ lateOver10: 1, importDetailTexts: { importNote: '随手写的' } });
+  assert.equal(unknownKey.patch.importDetailTexts, null);
+
+  // 格式与长度校验
+  const array = ledgerApi._test.normalizeImportEntry({ lateOver10: 1, importDetailTexts: ['1+1'] });
+  assert.equal(array.ok, false);
+  const tooLong = ledgerApi._test.normalizeImportEntry({ lateOver10: 1, importDetailTexts: { lateOver10: '1+'.repeat(120) } });
+  assert.equal(tooLong.ok, false);
+  assert.match(tooLong.error, /明细原文过长/);
+});
+
 test('import rejects non-admins, closed months and malformed rows', async t => {
   const tenantId = id(), employee = user(tenantId), stale = user(tenantId);
   const openLedger = ledgerDoc({ tenantId, rows: [] });

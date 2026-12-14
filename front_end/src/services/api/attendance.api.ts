@@ -214,11 +214,27 @@ export interface AttendanceLedgerRow {
   lateTotal: number | null
   earlyLeave: number | null
   noClockRecord: number | null
+  /** 导入表里的请假（分钟）；null = 这份文件没有请假列。只作核对，实到与旷工仍按审批申请单。 */
+  importLeaveMinutes?: number | null
+  /** 导入表里的加班（分钟），按工作日 / 周六 / 周日分列；任一列有值时「加班」以导入为准。 */
+  importOvertimeWeekdayMinutes?: number | null
+  importOvertimeSaturdayMinutes?: number | null
+  importOvertimeSundayMinutes?: number | null
+  /** 明细列原文（「1+1+1+1」这类），只做核对展示 */
+  importDetailTexts?: Partial<Record<AttendanceLedgerImportDetailKey, string>> | null
   importNote: string
   importedAt: string | null
   version: number
   requiresLeaveReconciliation?: boolean
 }
+
+/**
+ * 明细原文能挂在哪些字段上（「1+1+1+1」这类写法）。
+ * 只做核对展示，**不参与计算**：数字口径永远是「合计列优先，合计列缺失时才用明细临时求和」。
+ */
+export type AttendanceLedgerImportDetailKey =
+  | 'lateWithin10' | 'lateOver10' | 'lateTotal' | 'earlyLeave' | 'noClockRecord'
+  | 'importLeaveMinutes' | 'importOvertimeWeekdayMinutes' | 'importOvertimeSaturdayMinutes' | 'importOvertimeSundayMinutes'
 
 /**
  * 一行要导入的考勤记录。
@@ -232,6 +248,13 @@ export interface AttendanceLedgerImportEntry {
   lateTotal?: number | null
   earlyLeave?: number | null
   noClockRecord?: number | null
+  /** 请假 / 加班：单位都是分钟，前端把「天 / 时 / 小时」折算好再传；不传即视为文件里没这一列。 */
+  importLeaveMinutes?: number | null
+  importOvertimeWeekdayMinutes?: number | null
+  importOvertimeSaturdayMinutes?: number | null
+  importOvertimeSundayMinutes?: number | null
+  /** 明细列原文，例如 { lateOver10: '1+1+1+1' }；只存文本，不参与计算 */
+  importDetailTexts?: Partial<Record<AttendanceLedgerImportDetailKey, string>> | null
   importNote?: string
 }
 
@@ -312,6 +335,12 @@ export interface AttendancePersonDetail {
     lateTotal: number | null
     earlyLeave: number | null
     noClockRecord: number | null
+    importLeaveMinutes: number | null
+    importOvertimeWeekdayMinutes: number | null
+    importOvertimeSaturdayMinutes: number | null
+    importOvertimeSundayMinutes: number | null
+    /** 明细列原文（「1+1+1+1」这类），只做核对展示；null 表示这次导入没存原文 */
+    importDetailTexts: Partial<Record<AttendanceLedgerImportDetailKey, string>> | null
     importNote: string
     importedAt: string | null
   }
@@ -348,6 +377,12 @@ export interface AttendanceLogEntry {
     lateTotal: number | null
     earlyLeave: number | null
     noClockRecord: number | null
+    importLeaveMinutes: number | null
+    importOvertimeWeekdayMinutes: number | null
+    importOvertimeSaturdayMinutes: number | null
+    importOvertimeSundayMinutes: number | null
+    /** 明细列原文（「1+1+1+1」这类），只做核对展示 */
+    importDetailTexts?: Partial<Record<AttendanceLedgerImportDetailKey, string>> | null
   }
   importNote?: string
 }
@@ -365,10 +400,18 @@ export interface AttendancePersonStats {
   lateCount: number | null
   earlyLeaveCount: number | null
   absenceMinutes: number | null
+  /** 加班：有导入值以导入为准，否则用已批申请单时长。 */
   overtimeMinutes: number
+  /** 已批申请单口径的加班；与 importedOvertimeMinutes 不一致时界面标黄。 */
+  overtimeApprovedMinutes?: number
+  /** 导入口径的加班合计；null = 没导入过加班列。 */
+  importedOvertimeMinutes?: number | null
   fieldworkDays: number
   outingMinutes: number
+  /** 已批申请单口径的请假（实到与旷工按它算）。 */
   leaveMinutes: number
+  /** 导入表里的请假；null = 没导入过请假列。与 leaveMinutes 不一致时界面标黄。 */
+  importedLeaveMinutes?: number | null
   /** 工作比率（%）：实到 ÷ 应出勤；未知时为 null */
   workRatio: number | null
   /** 全勤：无请假、无旷工、无迟到早退，且实际出勤不少于应出勤 */

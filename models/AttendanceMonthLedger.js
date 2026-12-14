@@ -27,8 +27,27 @@ const employeeRowSchema = new mongoose.Schema({
   lateTotal: { type: Number, default: null },
   earlyLeave: { type: Number, default: null },
   noClockRecord: { type: Number, default: null },
+  /**
+   * 导入表里的请假（分钟）。**不替代**已批申请单算出的请假：实到与旷工仍按申请单口径，
+   * 两者不一致时在明细里标黄提示，由考勤管理员判断以哪个为准。
+   */
+  importLeaveMinutes: { type: Number, default: null },
+  /**
+   * 导入表里的加班（分钟），按工作日 / 周六 / 周日分列。
+   * 只要导入过（任一列有值），统计与明细里的「加班」就以导入值为准；
+   * 三个字段都是 null 表示这份文件没有加班列，沿用已批申请单的加班时长。
+   */
+  importOvertimeWeekdayMinutes: { type: Number, default: null },
+  importOvertimeSaturdayMinutes: { type: Number, default: null },
+  importOvertimeSundayMinutes: { type: Number, default: null },
   /** 导入表里的备注；与确认说明 note 分开存，避免互相覆盖 */
   importNote: { type: String, default: '', maxlength: 2000 },
+  /**
+   * 明细列的**原文**（如「1+1+1+1」「2天2时」），键是字段名，只用来核对与展示。
+   * 上面的数字字段才是参与计算的口径（合计列优先，合计列没识别到时用明细临时求和）；
+   * 原样保留是为了让台账上看到的与那张 Excel 一致，不至于只剩一个算出来的总数。
+   */
+  importDetailTexts: { type: mongoose.Schema.Types.Mixed, default: null },
   importedAt: { type: Date, default: null },
   version: { type: Number, default: 0 }
 }, { _id: false });
